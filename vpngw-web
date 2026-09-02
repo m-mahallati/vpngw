@@ -25,6 +25,7 @@ import time
 CONF = os.environ.get("VPNGW_CONF", "/etc/vpngw.conf")
 PASSWD_FILE = "/etc/vpngw.passwd"
 VPNGW = "/usr/local/sbin/vpngw"
+ADBLOCK_HOSTS = "/var/lib/vpngw/adblock/blocklist.hosts"
 
 # ---------------------------------------------------------------------------
 # config
@@ -36,7 +37,7 @@ def load_conf():
         "LAN_IF": "", "VPN_IF": "xvpn-tun0", "LAN_CIDR": "",
         "WEB_PORT": "8088", "WEB_BIND": "", "WEB_USER": "admin",
         "BLOCK_IPS": "", "BYPASS_IPS": "", "BLOCK_USERS": "",
-        "UPSTREAM_DNS": "", "KILL_SWITCH": "yes",
+        "UPSTREAM_DNS": "", "KILL_SWITCH": "yes", "ADBLOCK": "no",
     }
     try:
         with open(CONF) as f:
@@ -138,6 +139,16 @@ def neighbours(cfg):
     return rows
 
 
+def adblock_domains():
+    """How many domains the compiled blocklist covers (0 if never built)."""
+    # each domain is listed once per address family, so count one of them
+    try:
+        with open(ADBLOCK_HOSTS, "rb") as f:
+            return sum(1 for line in f if line.startswith(b"0.0.0.0 "))
+    except OSError:
+        return 0
+
+
 def client_state(ip, cfg):
     if ip in cfg["BLOCK_IPS"].split():
         return "blocked"
@@ -174,6 +185,7 @@ def snapshot():
         "lan_if": cfg["LAN_IF"], "lan_ip": lan_ip(cfg), "lan_cidr": cfg["LAN_CIDR"],
         "vpn_if": cfg["VPN_IF"], "tunnel_up": iface_up(cfg["VPN_IF"]),
         "kill_switch": cfg["KILL_SWITCH"], "dns": cfg["UPSTREAM_DNS"],
+        "adblock": cfg["ADBLOCK"] == "yes", "adblock_domains": adblock_domains(),
         "blocked_users": cfg["BLOCK_USERS"].split(),
         "watchdog": wd.strip() == "enabled",
         "clients": clients,
@@ -244,6 +256,7 @@ padding:8px 16px;font-size:13px;font-weight:500}
 button.danger{background:var(--bad);border-color:var(--bad);color:#fff;
 padding:8px 16px;font-size:13px;font-weight:500}
 button:disabled{opacity:.5;cursor:default}
+button.mini{padding:1px 7px;font-size:11px;margin-left:6px;vertical-align:1px}
 .acts{display:flex;gap:6px;justify-content:flex-end}
 .muted{color:var(--dim)}
 .off-row{opacity:.5}
@@ -294,6 +307,9 @@ function render(d){
     ['Gateway', dot(d.on)+(d.on?'On':'Off')],
     ['Tunnel', dot(d.tunnel_up,!d.tunnel_up)+(d.tunnel_up?d.vpn_if:'down')],
     ['Kill switch', d.kill_switch==='yes'?'Enabled':'Off'],
+    ['Ad blocking', dot(d.adblock)+(d.adblock?d.adblock_domains.toLocaleString()+' domains':'Off')+
+      ` <button class="mini" onclick="post('${d.adblock?'ads-off':'ads-on'}')">`+
+      (d.adblock?'Off':'On')+'</button>'],
     ['Watchdog', dot(d.watchdog)+(d.watchdog?'Active':'Disabled')],
     ['LAN', d.lan_cidr||'—'],
     ['DNS', d.dns||'—'],
@@ -328,7 +344,10 @@ ALLOWED = {
     "on": ["on"], "off": ["off"],
     "block": ["block"], "unblock": ["unblock"],
     "bypass": ["bypass"], "unbypass": ["unbypass"],
+    "ads-on": ["ads", "on"], "ads-off": ["ads", "off"],
 }
+# actions that act on the gateway as a whole rather than on one client IP
+NO_TARGET = {"on", "off", "ads-on", "ads-off"}
 IP_RE = re.compile(r"^(\d{1,3}\.){3}\d{1,3}(/\d{1,2})?$")
 
 
@@ -395,12 +414,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._send(400, json.dumps({"ok": False, "message": "unknown action"}))
 
         argv = [VPNGW] + ALLOWED[action]
-        if action not in ("on", "off"):
+        if action not in NO_TARGET:
             if not IP_RE.match(target):
                 return self._send(400, json.dumps({"ok": False, "message": "invalid IP"}))
             argv.append(target)
 
-        rc, out, err = sh(*argv, timeout=60)
+        rc, out, err = sh(*argv, timeout=300 if action == "ads-on" else 60)
         text = strip_ansi((out or err)).strip().splitlines()
         text = [t.strip() for t in text if t.strip()]
         self.cfg = load_conf()  # rules may have changed

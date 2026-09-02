@@ -15,10 +15,11 @@ systemctl disable --now dnsmasq >/dev/null 2>&1 || true
 echo "==> installing /usr/local/sbin/vpngw"
 install -m 0755 "$SRC/vpngw" /usr/local/sbin/vpngw
 install -m 0755 "$SRC/vpngw-web" /usr/local/sbin/vpngw-web
-install -d -m 0755 /var/lib/vpngw
+install -d -m 0755 /var/lib/vpngw /var/lib/vpngw/adblock
 
 echo "==> installing systemd units"
-for u in vpn-gateway.service vpngw-watchdog.service vpngw-watchdog.timer vpngw-web.service; do
+for u in vpn-gateway.service vpngw-watchdog.service vpngw-watchdog.timer \
+         vpngw-adblock-update.service vpngw-adblock-update.timer vpngw-web.service; do
     install -m 0644 "$SRC/systemd/$u" "/etc/systemd/system/$u"
 done
 systemctl daemon-reload
@@ -64,6 +65,16 @@ BLOCK_IPV6=yes
 
 DNS_CACHE_SIZE=1000
 DNSMASQ_SERVICE=dnsmasq
+
+# --- ad blocking ----------------------------------------------------------
+# Answer known ad and tracking domains with 0.0.0.0 for every client that uses
+# this Pi for DNS. Turn on with: vpngw ads on
+ADBLOCK=no
+ADBLOCK_TV=yes
+ADBLOCK_LISTS="https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts"
+ADBLOCK_ALLOW=""
+ADBLOCK_DENY=""
+ADBLOCK_FORCE_DNS=no
 
 # Per-client exceptions — manage these with:
 #   vpngw block <ip> / unblock <ip>     no internet through the Pi at all
@@ -112,6 +123,7 @@ cat <<'EOF'
   Survive reboots:     sudo vpngw enable-boot
 
   Optional extras:
+    sudo vpngw ads on          block ad + tracking domains for every client
     sudo vpngw watchdog on     auto-reconnect the VPN (set VPN_RESTART_CMD first)
     sudo vpngw web-passwd      set a dashboard password
     sudo vpngw web on          browse to http://<pi-ip>:8088

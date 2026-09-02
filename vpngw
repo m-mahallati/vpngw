@@ -8,6 +8,7 @@
 #   vpngw test      verify the exit IP actually goes through the tunnel
 #   vpngw block <ip> / unblock <ip>     deny a client entirely
 #   vpngw bypass <ip> / unbypass <ip>   let a client skip the tunnel
+#   vpngw ads on / off                  block ad + tracking domains via DNS
 #   vpngw clients   show both lists
 #   vpngw enable-boot / disable-boot
 #
@@ -22,6 +23,10 @@ WATCHDOG_SERVICE=vpngw-watchdog.timer
 WEB_SERVICE=vpngw-web.service
 WEB_PASSWD_FILE=/etc/vpngw.passwd
 STATE_DIR=/var/lib/vpngw
+ADBLOCK_CONF=/etc/dnsmasq.d/vpngw-adblock.conf
+ADBLOCK_DIR="$STATE_DIR/adblock"
+ADBLOCK_HOSTS="$ADBLOCK_DIR/blocklist.hosts"
+ADBLOCK_TIMER=vpngw-adblock-update.timer
 
 # ----------------------------------------------------------------------------
 # defaults (override in /etc/vpngw.conf)
@@ -36,6 +41,14 @@ DNS_LEAK_GUARD=yes              # also block the Pi's own queries to UPSTREAM_DN
 BLOCK_IPV6=yes                  # stop clients leaking over IPv6
 DNS_CACHE_SIZE=1000
 DNSMASQ_SERVICE=dnsmasq
+
+# --- ad blocking ----------------------------------------------------------
+ADBLOCK=no                      # answer known ad/tracker domains with 0.0.0.0
+ADBLOCK_TV=yes                  # also use the built-in Apple TV / YouTube list
+ADBLOCK_LISTS="https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts"
+ADBLOCK_ALLOW=""                # domains never blocked (subdomains included)
+ADBLOCK_DENY=""                 # extra domains to block (subdomains included)
+ADBLOCK_FORCE_DNS=no            # redirect clients that hardcode their own resolver
 
 # Per-client exceptions (space-separated IPs or CIDRs, managed by the CLI)
 BLOCK_IPS=""                    # denied entirely — no internet through the Pi at all
@@ -163,6 +176,7 @@ FWD_CHAIN=VPNGW_FWD
 IN_CHAIN=VPNGW_IN
 OUT_CHAIN=VPNGW_OUT
 NAT_CHAIN=VPNGW_NAT
+DNAT_CHAIN=VPNGW_DNAT
 FWD6_CHAIN=VPNGW_FWD6
 ACCT_CHAIN=VPNGW_ACCT
 
@@ -178,6 +192,8 @@ fw_clear() {
     n=0; while [ "$n" -lt 64 ] && ipt -C INPUT   -j "$IN_CHAIN";  do ipt -D INPUT   -j "$IN_CHAIN";  n=$((n+1)); done
     n=0; while [ "$n" -lt 64 ] && ipt -C OUTPUT  -j "$OUT_CHAIN"; do ipt -D OUTPUT  -j "$OUT_CHAIN"; n=$((n+1)); done
     n=0; while [ "$n" -lt 64 ] && ipt -t nat -C POSTROUTING -j "$NAT_CHAIN"; do ipt -t nat -D POSTROUTING -j "$NAT_CHAIN"; n=$((n+1)); done
+    n=0; while [ "$n" -lt 64 ] && ipt -t nat -C PREROUTING -j "$DNAT_CHAIN"; do ipt -t nat -D PREROUTING -j "$DNAT_CHAIN"; n=$((n+1)); done
+    ipt -t nat -F "$DNAT_CHAIN"; ipt -t nat -X "$DNAT_CHAIN"
     ipt -F "$FWD_CHAIN"; ipt -X "$FWD_CHAIN"
     ipt -F "$IN_CHAIN";  ipt -X "$IN_CHAIN"
     ipt -F "$OUT_CHAIN"; ipt -X "$OUT_CHAIN"
@@ -210,6 +226,23 @@ fw_apply() {
     # --- NAT: masquerade LAN traffic leaving the tunnel ----------------------
     iptables -t nat -A "$NAT_CHAIN" -s "$LAN_CIDR" -o "$VPN_IF" -j MASQUERADE
     iptables -t nat -I POSTROUTING 1 -j "$NAT_CHAIN"
+
+    # --- DNAT: make every client actually use our resolver -------------------
+    # Ad blocking only reaches a device that asks us. Plenty of TVs and consoles
+    # ship a hardcoded resolver and ignore whatever DNS you hand them, so this
+    # rewrites any port-53 traffic leaving the LAN to point at dnsmasq here.
+    if [ "$ADBLOCK" = yes ] && [ "$ADBLOCK_FORCE_DNS" = yes ]; then
+        iptables -t nat -N "$DNAT_CHAIN"
+        # bypassed clients asked to skip this gateway — leave their DNS alone
+        for b in $BYPASS_IPS; do
+            iptables -t nat -A "$DNAT_CHAIN" -s "$b" -j RETURN
+        done
+        for p in udp tcp; do
+            iptables -t nat -A "$DNAT_CHAIN" -i "$LAN_IF" -s "$LAN_CIDR" \
+                ! -d "$LAN_IP" -p "$p" --dport 53 -j DNAT --to-destination "$LAN_IP:53"
+        done
+        iptables -t nat -I PREROUTING 1 -j "$DNAT_CHAIN"
+    fi
 
     # --- FORWARD -------------------------------------------------------------
     # Ordering matters more than the rules themselves: everything that is meant
@@ -420,11 +453,437 @@ dnsmasq_write() {
 }
 
 dnsmasq_remove() {
-    rm -f "$DNSMASQ_CONF"
+    rm -f "$DNSMASQ_CONF" "$ADBLOCK_CONF"
     if svc_active "$DNSMASQ_SERVICE"; then
         # if dnsmasq was only here for us, stop it; otherwise reload
         systemctl stop "$DNSMASQ_SERVICE" || true
     fi
+}
+
+# ----------------------------------------------------------------------------
+# ad blocking — DNS level, answered by the same dnsmasq that serves the LAN
+# ----------------------------------------------------------------------------
+# Two mechanisms, because they cover different things:
+#
+#   * downloaded lists are flat lists of exact hostnames, so they go into a
+#     hosts file loaded with addn-hosts= — cheap, and dnsmasq keeps it in a
+#     hash table instead of the domain-match tree.
+#   * the built-in list and ADBLOCK_DENY are parent domains, so they go in as
+#     address=/domain/0.0.0.0, which also catches every subdomain.
+#
+# The allowlist has to fight both: dnsmasq answers hosts entries locally, and
+# no server= line can override that, so allowed names are filtered out of the
+# hosts file when it is compiled. For the address= wildcards a server=/name/#
+# line is enough — dnsmasq picks the most specific matching domain, so a more
+# specific allow beats a broader block.
+# Domains blocked with every subdomain. Aimed at TV devices: the streaming-box
+# ad networks, the Google ad endpoints the YouTube app calls, and the telemetry
+# an Apple TV sends home. Deliberately excludes anything that carries actual
+# video, because YouTube serves its in-stream ads from the same hosts as the
+# video and blocking those kills playback instead of the ad.
+adblock_builtin() {
+    cat <<'EOF'
+# --- Google / YouTube ad + measurement endpoints ---------------------------
+doubleclick.net
+googleadservices.com
+googlesyndication.com
+googletagservices.com
+googletagmanager.com
+google-analytics.com
+analytics.google.com
+adservice.google.com
+pagead.l.google.com
+2mdn.net
+ads.youtube.com
+imasdk.googleapis.com          # the video-ad SDK smart-TV apps load
+app-measurement.com
+
+# --- Apple TV: adverts + analytics -----------------------------------------
+iadsdk.apple.com
+iad.apple.com
+api-adservices.apple.com
+metrics.apple.com
+securemetrics.apple.com
+supportmetrics.apple.com
+books-analytics-events.apple.com
+notes-analytics-events.apple.com
+weather-analytics-events.apple.com
+
+# --- ad networks used by TV / set-top apps ---------------------------------
+adcolony.com
+applovin.com
+adsafeprotected.com
+moatads.com
+innovid.com
+spotxchange.com
+springserve.com
+freewheel.tv
+fwmrm.net
+amazon-adsystem.com
+scorecardresearch.com
+imrworldwide.com
+mopub.com
+unityads.unity3d.com
+flurry.com
+branch.io
+adjust.com
+appsflyer.com
+EOF
+}
+
+# stdin: hosts-file or plain-domain lines. stdout: one bare domain per line.
+adblock_normalise() {
+    awk '
+        { sub(/\r$/, ""); sub(/#.*/, "") }
+        NF == 0 { next }
+        {
+            if (NF == 1) {
+                d = $1
+            } else if ($1 ~ /^([0-9]{1,3}\.){3}[0-9]{1,3}$/ || $1 ~ /^[0-9a-fA-F]*:[0-9a-fA-F:]*$/) {
+                d = $2                       # hosts format: "0.0.0.0 name"
+            } else {
+                next
+            }
+            d = tolower(d)
+            sub(/\.$/, "", d)
+            if (d ~ /^(localhost|broadcasthost|ip6-|local$)/) next
+            if (d ~ /^([0-9]{1,3}\.){3}[0-9]{1,3}$/) next
+            # a real name: labels of letters/digits/hyphens, at least one dot
+            if (d !~ /^[a-z0-9]([a-z0-9_-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9_-]*[a-z0-9])?)+$/) next
+            print d
+        }'
+}
+
+# stdin/stdout: drop any domain that is allowlisted, or a subdomain of one
+adblock_filter_allow() {
+    if [ -z "${ADBLOCK_ALLOW// /}" ]; then cat; return; fi
+    awk -v allow="$ADBLOCK_ALLOW" '
+        BEGIN { n = split(tolower(allow), a, /[ \t]+/) }
+        {
+            for (i = 1; i <= n; i++) {
+                if (a[i] == "") continue
+                if ($0 == a[i]) next
+                s = "." a[i]
+                if (length($0) > length(s) &&
+                    substr($0, length($0) - length(s) + 1) == s) next
+            }
+            print
+        }'
+}
+
+# the wildcard half: built-in list + ADBLOCK_DENY, minus anything allowlisted
+adblock_wildcards() {
+    {
+        [ "$ADBLOCK_TV" = yes ] && adblock_builtin
+        for d in $ADBLOCK_DENY; do printf '%s\n' "$d"; done
+    } | adblock_normalise | adblock_filter_allow | sort -u
+}
+
+adblock_list_file() {
+    printf '%s/raw/%s.txt' "$ADBLOCK_DIR" \
+        "$(printf '%s' "$1" | md5sum | cut -c1-12)"
+}
+
+# Download every list in ADBLOCK_LISTS. A list that fails to download keeps its
+# previous copy — an ad blocker that empties itself because the wifi blipped is
+# worse than a slightly stale one.
+adblock_fetch() {
+    have curl || { warn "curl is not installed — cannot download blocklists"; return 1; }
+    mkdir -p "$ADBLOCK_DIR/raw"
+
+    local url dest tmp got=0 want=0 keep=""
+    for url in $ADBLOCK_LISTS; do
+        want=$((want + 1))
+        dest="$(adblock_list_file "$url")"
+        keep="$keep $dest"
+        tmp="$dest.new"
+        if curl -fsSL --max-time 120 -o "$tmp" "$url" && [ -s "$tmp" ]; then
+            mv "$tmp" "$dest"
+            got=$((got + 1))
+            log "$(adblock_normalise < "$dest" | wc -l) domains from $url"
+        else
+            rm -f "$tmp"
+            if [ -s "$dest" ]; then
+                warn "download failed for $url — keeping the cached copy"
+            else
+                warn "download failed for $url — and there is no cached copy"
+            fi
+        fi
+    done
+
+    # drop caches for lists that are no longer configured
+    local f
+    for f in "$ADBLOCK_DIR"/raw/*.txt; do
+        [ -e "$f" ] || continue
+        case " $keep " in *" $f "*) ;; *) rm -f "$f" ;; esac
+    done
+
+    [ "$want" -eq 0 ] && warn "ADBLOCK_LISTS is empty — only the built-in list is used"
+    [ "$got" -gt 0 ] || [ "$want" -eq 0 ]
+}
+
+# Compile the cached downloads into the hosts file dnsmasq loads.
+adblock_compile() {
+    mkdir -p "$ADBLOCK_DIR"
+    local tmp="$ADBLOCK_HOSTS.new"
+    # Both address families per name. Verified: with only an A record dnsmasq
+    # answers A locally but still forwards the AAAA, so the ad host stays
+    # reachable over IPv6 for anyone running with BLOCK_IPV6=no.
+    cat "$ADBLOCK_DIR"/raw/*.txt 2>/dev/null |
+        adblock_normalise | adblock_filter_allow | sort -u |
+        awk '{print "0.0.0.0 " $0; print ":: " $0}' > "$tmp"
+    mv "$tmp" "$ADBLOCK_HOSTS"
+    chmod 644 "$ADBLOCK_HOSTS"
+}
+
+# distinct domains, not lines — each name is listed once per address family
+adblock_count() {
+    local n=0
+    [ -s "$ADBLOCK_HOSTS" ] && n="$(grep -c '^0\.0\.0\.0 ' "$ADBLOCK_HOSTS" 2>/dev/null)"
+    printf '%s' "${n:-0}"
+}
+
+# Write (or remove) the dnsmasq snippet. Never downloads: this runs from
+# 'vpngw on', which may well be executing at boot before the link is up.
+adblock_write() {
+    if [ "$ADBLOCK" != yes ]; then
+        rm -f "$ADBLOCK_CONF"
+        return 0
+    fi
+    mkdir -p /etc/dnsmasq.d "$ADBLOCK_DIR"
+    {
+        echo "# generated by vpngw — do not edit."
+        echo "# vpngw ads allow <domain> / vpngw ads block <domain> / vpngw ads update"
+        [ -s "$ADBLOCK_HOSTS" ] && echo "addn-hosts=$ADBLOCK_HOSTS"
+        adblock_wildcards | while read -r d; do
+            echo "address=/$d/0.0.0.0"
+            echo "address=/$d/::"          # or the AAAA gets forwarded upstream
+        done
+        # most specific match wins, so this lifts a block for one name
+        for d in $ADBLOCK_ALLOW; do echo "server=/$d/#"; done
+    } > "$ADBLOCK_CONF"
+
+    if ! dnsmasq --test -C /etc/dnsmasq.conf >/dev/null 2>&1; then
+        rm -f "$ADBLOCK_CONF"
+        warn "dnsmasq rejected the generated ad-block config — ad blocking left off"
+        return 1
+    fi
+    return 0
+}
+
+# SIGHUP makes dnsmasq re-read its hosts files but not its config, so a changed
+# blocklist only needs a reload while turning blocking on or off needs a restart.
+dns_reload() {
+    svc_active "$DNSMASQ_SERVICE" || return 0
+    systemctl reload "$DNSMASQ_SERVICE" 2>/dev/null ||
+        systemctl restart "$DNSMASQ_SERVICE" 2>/dev/null ||
+        { warn "dnsmasq did not reload — see: journalctl -u $DNSMASQ_SERVICE -n 30"; return 1; }
+    return 0
+}
+
+dns_restart() {
+    svc_active "$DNSMASQ_SERVICE" || return 0
+    systemctl restart "$DNSMASQ_SERVICE" 2>/dev/null ||
+        { warn "dnsmasq failed to restart — see: journalctl -u $DNSMASQ_SERVICE -n 30"; return 1; }
+    return 0
+}
+
+adblock_timer() {
+    have systemctl || return 0
+    [ -f "/etc/systemd/system/$ADBLOCK_TIMER" ] || return 0
+    case "$1" in
+        on)  systemctl enable --now "$ADBLOCK_TIMER" >/dev/null 2>&1 ;;
+        off) systemctl disable --now "$ADBLOCK_TIMER" >/dev/null 2>&1 ;;
+    esac
+    return 0
+}
+
+adblock_query() {
+    have dig || return 2
+    resolve_soft
+    local server="${LAN_IP:-127.0.0.1}"
+    # +short prints its own error text on stdout when the server is unreachable,
+    # so keep only something that is actually an address
+    dig +short +time=3 +tries=1 @"$server" "$1" A 2>/dev/null |
+        grep -m1 -E '^([0-9]{1,3}\.){3}[0-9]{1,3}$'
+    return 0
+}
+
+cmd_ads() {
+    local action="${1:-status}" target="${2:-}"
+    case "$action" in
+        on|enable)
+            need_root
+            have dnsmasq || die "dnsmasq is not installed (apt install dnsmasq)"
+            conf_set ADBLOCK yes; ADBLOCK=yes
+            if [ ! -s "$ADBLOCK_HOSTS" ]; then
+                log "downloading blocklists (first run)…"
+                adblock_fetch || warn "using the built-in list only"
+                adblock_compile
+            fi
+            adblock_write || die "ad blocking could not be enabled"
+            dns_restart
+            adblock_timer on
+            # the forced-DNS rule is conditional on ADBLOCK, so it has to be
+            # reinstalled whenever ADBLOCK changes
+            [ "$ADBLOCK_FORCE_DNS" = yes ] && state_is_on && { resolve_settings; fw_apply; }
+            ok "ad blocking on — $(adblock_count) domains + $(adblock_wildcards | wc -l) wildcards"
+            state_is_on || log "gateway is off — this takes effect on the next 'vpngw on'"
+            printf '\n'
+            warn "YouTube's in-video ads come from the same servers as the video"
+            warn "itself, so DNS blocking cannot remove them. Everything else —"
+            warn "banner ads, app ads, tracking — is blocked."
+            printf '\n' ;;
+
+        off|disable)
+            need_root
+            conf_set ADBLOCK no; ADBLOCK=no
+            adblock_write
+            dns_restart
+            adblock_timer off
+            [ "$ADBLOCK_FORCE_DNS" = yes ] && state_is_on && { resolve_settings; fw_apply; }
+            ok "ad blocking off (the downloaded lists are kept)" ;;
+
+        update|refresh)
+            need_root
+            [ "$ADBLOCK" = yes ] || warn "ad blocking is off — updating the lists anyway"
+            adblock_fetch || warn "some lists could not be refreshed"
+            adblock_compile
+            if [ "$ADBLOCK" = yes ]; then
+                adblock_write && dns_reload
+            fi
+            ok "blocklist rebuilt — $(adblock_count) domains" ;;
+
+        allow|unallow|block|unblock)
+            need_root
+            [ -n "$target" ] || die "usage: vpngw ads $action <domain>"
+            valid_domain "$target" || die "'$target' is not a valid domain name"
+            local var cur new
+            case "$action" in
+                allow|unallow) var=ADBLOCK_ALLOW ;;
+                *)             var=ADBLOCK_DENY  ;;
+            esac
+            cur="${!var}"
+            case "$action" in
+                allow|block)
+                    list_has "$cur" "$target" && { warn "$target is already in $var"; exit 0; }
+                    new="$(list_add "$cur" "$target")" ;;
+                unallow|unblock)
+                    list_has "$cur" "$target" || { warn "$target is not in $var"; exit 0; }
+                    new="$(list_del "$cur" "$target")" ;;
+            esac
+            conf_set "$var" "$new"
+            declare -g "$var=$new"
+
+            case "$action" in
+                allow)   ok "$target and its subdomains will never be blocked" ;;
+                unallow) ok "$target is no longer allowlisted" ;;
+                block)   ok "$target and its subdomains are now blocked" ;;
+                unblock) ok "$target is no longer in the extra block list" ;;
+            esac
+
+            if [ "$ADBLOCK" = yes ]; then
+                # the allowlist is applied while the hosts file is compiled, so
+                # an allow/unallow means rebuilding it, not just rewriting conf
+                case "$action" in
+                    allow|unallow) adblock_compile ;;
+                esac
+                if adblock_write; then
+                    if svc_active "$DNSMASQ_SERVICE"; then
+                        dns_restart && ok "dnsmasq reloaded"
+                    else
+                        log "dnsmasq is not running — takes effect on the next 'vpngw on'"
+                    fi
+                fi
+            else
+                log "ad blocking is off — takes effect on 'vpngw ads on'"
+            fi ;;
+
+        force-dns)
+            need_root
+            case "$target" in
+                on|yes)  conf_set ADBLOCK_FORCE_DNS yes; ADBLOCK_FORCE_DNS=yes
+                         ok "every LAN client's DNS is now redirected to this Pi" ;;
+                off|no)  conf_set ADBLOCK_FORCE_DNS no;  ADBLOCK_FORCE_DNS=no
+                         ok "clients may use their own resolver again" ;;
+                *)       die "usage: vpngw ads force-dns on|off" ;;
+            esac
+            if state_is_on; then
+                resolve_settings; fw_apply; ok "rules reloaded"
+                [ "$ADBLOCK" = yes ] || warn "ad blocking itself is off — turn it on with: vpngw ads on"
+            else
+                log "gateway is off — takes effect on the next 'vpngw on'"
+            fi ;;
+
+        test|check)
+            [ -n "$target" ] || die "usage: vpngw ads test <domain>"
+            have dig || die "dig is not installed (apt install dnsutils)"
+            resolve_soft
+            local a
+            a="$(adblock_query "$target")"
+            printf '\n  %-22s %s\n' "$target" "${a:-no answer}"
+            case "$a" in
+                0.0.0.0) ok "blocked" ;;
+                "")      warn "no answer — is dnsmasq running on ${LAN_IP:-127.0.0.1}?" ;;
+                *)       warn "not blocked (resolves normally)" ;;
+            esac
+            printf '\n' ;;
+
+        list|show)
+            printf '\n  %sAllowlisted%s (never blocked, subdomains included)\n' "$C_OK" "$C_OFF"
+            if [ -n "${ADBLOCK_ALLOW// /}" ]; then
+                for d in $ADBLOCK_ALLOW; do printf '    %s\n' "$d"; done
+            else
+                printf '    %s(none)%s\n' "$C_DIM" "$C_OFF"
+            fi
+            printf '\n  %sExtra blocked%s (on top of the lists, subdomains included)\n' "$C_BAD" "$C_OFF"
+            if [ -n "${ADBLOCK_DENY// /}" ]; then
+                for d in $ADBLOCK_DENY; do printf '    %s\n' "$d"; done
+            else
+                printf '    %s(none)%s\n' "$C_DIM" "$C_OFF"
+            fi
+            printf '\n  %sSources%s\n' "$C_DIM" "$C_OFF"
+            [ "$ADBLOCK_TV" = yes ] &&
+                printf '    built-in TV/YouTube list (%s domains)\n' "$(adblock_builtin | adblock_normalise | wc -l)"
+            for u in $ADBLOCK_LISTS; do printf '    %s\n' "$u"; done
+            printf '\n' ;;
+
+        status|*)
+            resolve_soft
+            printf '\n'
+            if [ "$ADBLOCK" = yes ]; then
+                printf '  %-22s %senabled%s\n' "ad blocking" "$C_OK" "$C_OFF"
+            else
+                printf '  %-22s %sdisabled%s\n' "ad blocking" "$C_BAD" "$C_OFF"
+            fi
+            printf '  %-22s %s\n' "blocked domains" "$(adblock_count)"
+            printf '  %-22s %s\n' "wildcard domains" "$(adblock_wildcards | wc -l)"
+            if [ -s "$ADBLOCK_HOSTS" ]; then
+                printf '  %-22s %s\n' "lists updated" \
+                    "$(date -r "$ADBLOCK_HOSTS" '+%Y-%m-%d %H:%M' 2>/dev/null || echo unknown)"
+            else
+                printf '  %-22s %s\n' "lists updated" "never — run: vpngw ads update"
+            fi
+            if svc_enabled "$ADBLOCK_TIMER"; then
+                printf '  %-22s %s\n' "auto-update" "enabled (weekly)"
+            else
+                printf '  %-22s %s\n' "auto-update" "disabled"
+            fi
+            printf '  %-22s %s\n' "force client DNS" "$ADBLOCK_FORCE_DNS"
+            printf '  %-22s %s\n' "allowlisted" "${ADBLOCK_ALLOW:-(none)}"
+            printf '  %-22s %s\n' "extra blocked" "${ADBLOCK_DENY:-(none)}"
+
+            if [ "$ADBLOCK" = yes ] && have dig && svc_active "$DNSMASQ_SERVICE"; then
+                local a
+                a="$(adblock_query doubleclick.net)"
+                if [ "$a" = "0.0.0.0" ]; then
+                    ok "live check: doubleclick.net is blocked"
+                else
+                    warn "live check: doubleclick.net → ${a:-no answer} (not blocked)"
+                fi
+            fi
+            printf '\n' ;;
+    esac
 }
 
 # ----------------------------------------------------------------------------
@@ -447,6 +906,17 @@ cmd_on() {
 
     fw_apply
     ok "firewall rules installed (kill switch: $KILL_SWITCH, ipv6 blocked: $BLOCK_IPV6)"
+
+    # before dnsmasq_write, so the single restart below picks both up
+    if [ "$ADBLOCK" = yes ]; then
+        if adblock_write; then
+            if [ -s "$ADBLOCK_HOSTS" ]; then
+                ok "ad blocking on — $(adblock_count) domains + $(adblock_wildcards | wc -l) wildcards"
+            else
+                warn "ad blocking on, but no lists downloaded yet — run: vpngw ads update"
+            fi
+        fi
+    fi
 
     dnsmasq_write
     ok "dnsmasq serving DNS on $LAN_IP:53 → ${UPSTREAM_DNS// /, }"
@@ -521,6 +991,11 @@ cmd_status() {
     printf '  %-22s %s\n' "Kill switch"    "$KILL_SWITCH"
     printf '  %-22s %s\n' "DNS leak guard" "$DNS_LEAK_GUARD"
     printf '  %-22s %s\n' "IPv6 blocked"   "$BLOCK_IPV6"
+    if [ "$ADBLOCK" = yes ]; then
+        printf '  %-22s %son%s (%s domains)\n' "Ad blocking" "$C_OK" "$C_OFF" "$(adblock_count)"
+    else
+        printf '  %-22s %s\n' "Ad blocking" "off"
+    fi
 
     if svc_enabled "$SERVICE"; then
         printf '  %-22s %s\n' "Start at boot" "yes"
@@ -894,6 +1369,33 @@ cmd_doctor() {
                         || d_ok "resolv.conf doesn't clash with the leak guard"
     fi
 
+    printf '\n  %sad blocking%s\n' "$C_DIM" "$C_OFF"
+    if [ "$ADBLOCK" != yes ]; then
+        d_ok "disabled" "enable with: vpngw ads on"
+    else
+        local n
+        n="$(adblock_count)"
+        [ "$n" -gt 0 ] && d_ok "blocklist compiled" "$n domains" \
+                       || d_bad "blocklist is empty" "run 'vpngw ads update'"
+        [ -f "$ADBLOCK_CONF" ] && d_ok "dnsmasq snippet present" "$ADBLOCK_CONF" \
+                              || d_bad "dnsmasq snippet missing" "run 'vpngw restart'"
+        svc_enabled "$ADBLOCK_TIMER" && d_ok "weekly list refresh enabled" \
+                                    || d_warn "list auto-update disabled" "lists will go stale"
+        if [ "$ADBLOCK_FORCE_DNS" != yes ]; then
+            d_warn "clients may use their own DNS" "a device that ignores your DNS setting skips the blocklist — vpngw ads force-dns on"
+        elif state_is_on && [ "$(id -u)" -eq 0 ]; then
+            iptables -t nat -S "$DNAT_CHAIN" 2>/dev/null | grep -q DNAT \
+                && d_ok "client DNS redirected to this Pi" \
+                || d_bad "forced-DNS rule missing" "run 'vpngw restart'"
+        fi
+        if have dig && svc_active "$DNSMASQ_SERVICE"; then
+            local a
+            a="$(adblock_query doubleclick.net)"
+            [ "$a" = "0.0.0.0" ] && d_ok "live check" "doubleclick.net is blocked" \
+                                 || d_warn "live check" "doubleclick.net → ${a:-no answer}"
+        fi
+    fi
+
     printf '\n  %sruntime%s\n' "$C_DIM" "$C_OFF"
     if state_is_on; then
         d_ok "gateway is ON"
@@ -1014,6 +1516,12 @@ broadcast_addr() {
 # ----------------------------------------------------------------------------
 valid_target() {
     [[ "$1" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}(/[0-9]{1,2})?$ ]]
+}
+
+valid_domain() {
+    # an IPv4 literal is a valid-looking name but never a useful block target
+    valid_target "$1" && return 1
+    [[ "$1" =~ ^[a-zA-Z0-9]([a-zA-Z0-9_-]*[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9_-]*[a-zA-Z0-9])?)+$ ]]
 }
 
 # rewrite KEY="..." in the config file
@@ -1199,6 +1707,16 @@ usage() {
 
     vpngw clients        show all three lists
 
+  ad blocking (DNS level, applies to every client using the Pi for DNS)
+
+    vpngw ads on|off             block ad and tracking domains
+    vpngw ads status|list        state, counts, and the local lists
+    vpngw ads update             re-download the blocklists
+    vpngw ads test <domain>      is this domain blocked right now?
+    vpngw ads allow <domain>     never block it (undo: ads unallow)
+    vpngw ads block <domain>     block it and its subdomains (undo: ads unblock)
+    vpngw ads force-dns on|off   redirect clients that ignore your DNS setting
+
   watchdog (reconnects the VPN when the tunnel dies)
 
     vpngw watchdog on|off|status
@@ -1237,6 +1755,7 @@ case "${1:-status}" in
     user-block)        cmd_list_edit BLOCK_USERS user-block   "${2:-}" ;;
     user-unblock)      cmd_list_edit BLOCK_USERS user-unblock "${2:-}" ;;
     clients|list)      cmd_clients ;;
+    ads|adblock)       cmd_ads "${2:-status}" "${3:-}" ;;
     enable-boot)       cmd_enable_boot ;;
     disable-boot)      cmd_disable_boot ;;
     config|edit)       need_root; "${EDITOR:-nano}" "$CONF" ;;

@@ -1,0 +1,13 @@
+[Unit]
+Description=Refresh the vpngw ad blocklists weekly
+
+[Timer]
+OnCalendar=weekly
+# spread the load so every Pi doesn't hit the list hosts at the same instant
+RandomizedDelaySec=2h
+# catch up after the Pi has been off
+Persistent=true
+Unit=vpngw-adblock-update.service
+
+[Install]
+WantedBy=timers.target

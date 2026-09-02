@@ -20,6 +20,7 @@ Most VPN clients only protect the device they're installed on. This lets any dev
 - **Kill switch** — if the tunnel drops, client traffic is dropped too, not silently sent out the plain uplink
 - **DNS leak guard** — the Pi's own resolver traffic is also confined to the tunnel
 - **Per-client rules, applied live** — `vpngw block <ip>` (no internet at all), `vpngw bypass <ip>` (skip the tunnel), `vpngw user-block <ssh-user>` (drop their outbound traffic, keep their SSH login working)
+- **Ad blocking** — `vpngw ads on` answers known ad and tracker domains with `0.0.0.0` for every client, with a built-in list for Apple TV / smart-TV ad networks ([and one honest limit](#ad-blocking))
 - **Web dashboard** — status, live per-client bandwidth, and one-click block/bypass from your phone
 - **Auto-reconnect watchdog** — notices a dead tunnel and runs your VPN's reconnect command
 - **`vpngw doctor`** — diagnoses the whole setup and tells you what's wrong before you hit it
@@ -60,6 +61,9 @@ sudo vpngw scan      # every device on the LAN and how it's routed
 sudo vpngw acct      # per-client bandwidth
 sudo vpngw test      # confirm the exit IP and DNS really use the tunnel
 sudo vpngw restart
+
+sudo vpngw ads on    # block ad and tracker domains for every client
+sudo vpngw ads status
 
 sudo vpngw enable-boot    # come up automatically after a reboot
 sudo vpngw disable-boot
@@ -159,6 +163,98 @@ Two caveats worth knowing:
 - **It matches on uid, so `sudo` escapes it.** Anything the user runs as root comes from uid 0 and is not blocked. If that matters, take them out of the sudo group as well.
 - **Existing connections drop instantly.** The owner match applies per-packet with no conntrack exemption, so downloads and sessions die the moment you run the command. `vpngw user-block` tells you how many processes that user currently has running.
 
+## Ad blocking
+
+```bash
+sudo vpngw ads on              # download the lists, start blocking
+sudo vpngw ads status          # state, domain counts, a live check
+sudo vpngw ads test <domain>   # is this one blocked right now?
+sudo vpngw ads off
+```
+
+dnsmasq is already answering DNS for every client, so blocking ads is a matter
+of answering the ad domains with `0.0.0.0` instead of forwarding them. It
+applies to **every device that uses the Pi for DNS** — there is no per-client
+switch, because dnsmasq resolves the same way for everyone.
+
+### Read this before you turn it on
+
+**YouTube's in-video ads cannot be blocked by DNS.** Not by `vpngw`, not by
+Pi-hole, not by anything that only sees domain names. YouTube serves the ad and
+the video you asked for from the same `*.googlevideo.com` hosts, chosen
+per-request; blocking that name blocks the video too. On an Apple TV, an Android
+TV or a games console the app also pins its own connections, so there is nothing
+to intercept short of a proxy that breaks TLS — which `vpngw` does not do.
+
+What DNS blocking *does* remove on a TV device:
+
+- home-screen and banner ads in the tvOS interface and in most other apps
+- the ad networks that free/ad-supported streaming apps call
+- ad measurement, attribution and telemetry traffic, including Apple's own
+- everything a browser on the LAN would have loaded from an ad domain
+
+So: worth turning on, and it makes an Apple TV noticeably quieter — but it will
+not remove the ad in front of a YouTube video. Nothing on the network can.
+
+### Lists
+
+`ADBLOCK_LISTS` holds the blocklist URLs, in hosts format or one domain per
+line. The default is StevenBlack's unified list (~130k domains). A weekly
+systemd timer refreshes them, and `vpngw ads update` does it on demand. A
+download that fails keeps the previous copy rather than emptying the blocklist.
+
+On top of the downloaded lists, `ADBLOCK_TV=yes` (the default) adds a built-in
+list of Apple TV, YouTube and smart-TV ad and telemetry domains — the Google ad
+endpoints, `iadsdk.apple.com` and Apple's analytics collectors, and the ad
+networks set-top apps embed. These are blocked *with every subdomain*, unlike
+the flat downloaded lists. `vpngw ads list` prints all of it.
+
+### When a list breaks something
+
+```bash
+sudo vpngw ads allow imasdk.googleapis.com   # never block it, subdomains too
+sudo vpngw ads unallow imasdk.googleapis.com
+sudo vpngw ads block ads.example.com         # block it, subdomains too
+sudo vpngw ads unblock ads.example.com
+```
+
+The allowlist wins over everything: allowed names are stripped out of the
+compiled blocklist, and a `server=` line overrides any wildcard block, so a
+specific allow beats a broader block.
+
+If a video app stalls on a black screen after turning ad blocking on, the usual
+culprit is `imasdk.googleapis.com` — the ad SDK some apps wait for before they
+will start playback. Allow it and the app plays again.
+
+### Devices that ignore your DNS setting
+
+```bash
+sudo vpngw ads force-dns on
+```
+
+Plenty of TVs and consoles ship a hardcoded resolver and quietly ignore whatever
+DNS you configure — which means they skip the blocklist entirely and you never
+find out. This adds a NAT rule that rewrites any port-53 traffic from the LAN to
+this Pi's dnsmasq, so the query is answered here whoever it was addressed to.
+Bypassed clients are left alone. It is off by default because it is a DNS
+hijack, however benign, and you should know it is on.
+
+It does not catch DNS-over-HTTPS or DNS-over-TLS, which some devices use and
+which look like ordinary HTTPS on the wire.
+
+### How it is wired up
+
+Downloaded lists become `/var/lib/vpngw/adblock/blocklist.hosts`, loaded with
+dnsmasq's `addn-hosts=`; the built-in list and `ADBLOCK_DENY` become
+`address=/domain/0.0.0.0` lines in `/etc/dnsmasq.d/vpngw-adblock.conf`, which
+also covers subdomains. Every name is written for both address families —
+verified in a live dnsmasq: with only an A record, dnsmasq answers the A locally
+but still forwards the AAAA upstream, so the ad host stays reachable over IPv6
+for anyone running with `BLOCK_IPV6=no`.
+
+`vpngw off` removes the drop-in along with the rest; the downloaded lists are
+kept so turning it back on needs no network.
+
 ## Web dashboard
 
 A small local dashboard — status, live per-client bandwidth, and one-click block/bypass — so you don't need to SSH in to change something.
@@ -204,7 +300,7 @@ Check what it's been doing with `vpngw watchdog status`, which includes the rece
 ## What `on` actually does
 
 1. `net.ipv4.ip_forward=1`, ICMP redirects off, loose reverse-path filtering (traffic enters and leaves on different interfaces).
-2. Creates dedicated iptables chains `VPNGW_FWD`, `VPNGW_IN`, `VPNGW_OUT`, `VPNGW_NAT` (and `VPNGW_FWD6`) so your existing rules are never flushed:
+2. Creates dedicated iptables chains `VPNGW_FWD`, `VPNGW_IN`, `VPNGW_OUT`, `VPNGW_NAT` (plus `VPNGW_FWD6` and `VPNGW_DNAT`) so your existing rules are never flushed:
    - MASQUERADE for `LAN_CIDR` leaving `VPN_IF`
    - MSS clamping so TCP survives the tunnel's smaller MTU
    - **drop LAN traffic not headed for the tunnel** (the kill switch), placed above the established/related accept so existing flows die with the tunnel too
@@ -212,8 +308,9 @@ Check what it's been doing with `vpngw watchdog status`, which includes the rece
    - drop the Pi's own DNS queries to the upstream resolvers if they'd leave outside the tunnel
    - drop all IPv6 forwarding from the LAN
 3. Writes `/etc/dnsmasq.d/vpngw.conf` and starts dnsmasq, listening on the Pi's LAN IP and forwarding to `UPSTREAM_DNS` over the tunnel, with caching and `filter-AAAA`.
+4. If `ADBLOCK=yes`, writes `/etc/dnsmasq.d/vpngw-adblock.conf` first, so the same dnsmasq start picks up the blocklist — and, if `ADBLOCK_FORCE_DNS=yes`, adds a `VPNGW_DNAT` chain in nat `PREROUTING` that redirects client DNS to the Pi.
 
-`off` unhooks and deletes those chains, removes the dnsmasq drop-in, stops dnsmasq, and sets `ip_forward=0`.
+`off` unhooks and deletes those chains, removes both dnsmasq drop-ins, stops dnsmasq, and sets `ip_forward=0`.
 
 ## Kill switch
 
@@ -248,6 +345,12 @@ This also assumes your VPN client puts the Pi's **default route** through the tu
 | `BLOCK_USERS` | local accounts whose outbound traffic is dropped (use `vpngw user-block`) |
 | `SSH_PORT` | exempted from user blocks so live sessions survive |
 | `DNS_CACHE_SIZE` | dnsmasq cache entries |
+| `ADBLOCK` | `yes` / `no` — answer ad domains with `0.0.0.0` (use `vpngw ads on`) |
+| `ADBLOCK_TV` | include the built-in Apple TV / YouTube / smart-TV ad list |
+| `ADBLOCK_LISTS` | space-separated blocklist URLs, refreshed weekly |
+| `ADBLOCK_ALLOW` | domains never blocked, subdomains included (use `vpngw ads allow`) |
+| `ADBLOCK_DENY` | extra domains to block, subdomains included (use `vpngw ads block`) |
+| `ADBLOCK_FORCE_DNS` | redirect client port-53 traffic to this Pi (use `vpngw ads force-dns`) |
 | `DNSMASQ_SERVICE` | systemd unit name for dnsmasq |
 | `VPN_RESTART_CMD` | command the watchdog runs to reconnect, e.g. `xvpn connect` |
 | `WATCHDOG_PING_HOST` | pinged through the tunnel to prove it carries traffic |
@@ -277,6 +380,15 @@ sudo rm -f /etc/resolv.conf && echo "nameserver 1.1.1.1" | sudo tee /etc/resolv.
 
 **A bypassed client is still going through the VPN** — `sudo vpngw clients`. If it says "no ip rule active", the policy route didn't install; the usual cause is that `LAN_GATEWAY` couldn't be auto-detected. Set it explicitly in `/etc/vpngw.conf` and run `sudo vpngw restart`. Confirm with `ip rule show priority 100` and `ip route show table 51`.
 
+**Ad blocking isn't doing anything on one device** — it is almost certainly not
+using the Pi for DNS. Check with `sudo vpngw ads test doubleclick.net` (that
+tests the Pi itself, and should say `0.0.0.0`), then on the device set its DNS to
+the Pi, or run `sudo vpngw ads force-dns on` to stop it choosing.
+
+**A video app shows a black screen since turning ad blocking on** — allow the ad
+SDK it waits for: `sudo vpngw ads allow imasdk.googleapis.com`. For anything
+else, find the domain in `sudo vpngw ads list` and allow it the same way.
+
 **Something's stuck** — `sudo vpngw off` is always safe and fully reverses everything; it never touches rules it didn't create.
 
 ## Notes
@@ -295,6 +407,8 @@ systemd/
   vpn-gateway.service     the gateway itself
   vpngw-watchdog.service  one watchdog check
   vpngw-watchdog.timer    runs the check every 60s
+  vpngw-adblock-update.service  refresh the ad blocklists
+  vpngw-adblock-update.timer    runs the refresh weekly
   vpngw-web.service       the dashboard
 examples/
   vpngw.conf.example      fully-commented config reference
@@ -308,12 +422,15 @@ LICENSE
 sudo vpngw off
 sudo vpngw web off
 sudo vpngw watchdog off
+sudo vpngw ads off
 sudo systemctl disable vpn-gateway 2>/dev/null
 sudo rm -f /usr/local/sbin/vpngw /usr/local/sbin/vpngw-web \
            /etc/systemd/system/vpn-gateway.service \
            /etc/systemd/system/vpngw-watchdog.{service,timer} \
+           /etc/systemd/system/vpngw-adblock-update.{service,timer} \
            /etc/systemd/system/vpngw-web.service \
-           /etc/vpngw.conf /etc/vpngw.passwd /etc/dnsmasq.d/vpngw.conf
+           /etc/vpngw.conf /etc/vpngw.passwd \
+           /etc/dnsmasq.d/vpngw.conf /etc/dnsmasq.d/vpngw-adblock.conf
 sudo rm -rf /var/lib/vpngw
 sudo systemctl daemon-reload
 ```

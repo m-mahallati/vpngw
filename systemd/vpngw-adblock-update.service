@@ -1,0 +1,9 @@
+[Unit]
+Description=vpngw ad blocklist refresh
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/vpngw ads update
+TimeoutStartSec=300
