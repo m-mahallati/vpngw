@@ -867,14 +867,45 @@ adblock_timer() {
     return 0
 }
 
+# Ask this gateway's own dnsmasq about a name. Sets two globals rather than
+# printing, because the caller needs both halves and a command substitution
+# would run this in a subshell and throw one of them away:
+#
+#   DNS_ADDR    the first A record, empty when the answer carries none
+#   DNS_RCODE   the DNS status — NOERROR, NXDOMAIN, SERVFAIL … — and empty
+#               only when the resolver did not reply at all
+#
+# Those are genuinely different answers, and collapsing them into one empty
+# string is what made 'ads test' blame dnsmasq for a domain that was simply
+# broken upstream. No address can mean the name is blocked, that it does not
+# exist, that its own servers are failing, or that there is nothing here to
+# ask — and only the last of those is dnsmasq's fault.
+# Is the gateway's dnsmasq answering at all? version.bind is answered by
+# dnsmasq itself and never forwarded, so this stays true even when every
+# upstream resolver is unreachable — which is precisely when we need to tell
+# "nothing is listening here" apart from "this one name is not coming back".
+dns_alive() {
+    have dig || return 1
+    local server="${LAN_IP:-127.0.0.1}"
+    # Look for the response header, not for output: with +short dig prints its
+    # own "communications error" text on stdout, so a non-empty answer is no
+    # proof that anything replied. A HEADER line appears only when a real DNS
+    # response came back, whatever its status.
+    dig +time=2 +tries=1 +noall +comments @"$server" version.bind CH TXT 2>/dev/null |
+        grep -q -- '->>HEADER<<-'
+}
+
 adblock_query() {
+    DNS_ADDR=""; DNS_RCODE=""
     have dig || return 2
     resolve_soft
-    local server="${LAN_IP:-127.0.0.1}"
-    # +short prints its own error text on stdout when the server is unreachable,
-    # so keep only something that is actually an address
-    dig +short +time=3 +tries=1 @"$server" "$1" A 2>/dev/null |
-        grep -m1 -E '^([0-9]{1,3}\.){3}[0-9]{1,3}$'
+    local server="${LAN_IP:-127.0.0.1}" out
+    out="$(dig +time=3 +tries=1 +noall +comments +answer @"$server" "$1" A 2>/dev/null)"
+    [ -n "$out" ] || return 0
+    DNS_RCODE="$(printf '%s\n' "$out" |
+        sed -n 's/.*->>HEADER<<-.*status: \([A-Z]*\).*/\1/p' | head -1)"
+    DNS_ADDR="$(printf '%s\n' "$out" |
+        awk '$4 == "A" && $5 ~ /^([0-9]{1,3}\.){3}[0-9]{1,3}$/ { print $5; exit }')"
     return 0
 }
 
@@ -987,15 +1018,34 @@ cmd_ads() {
         test|check)
             [ -n "$target" ] || die "usage: vpngw ads test <domain>"
             have dig || die "dig is not installed (apt install dnsutils)"
-            resolve_soft
-            local a
-            a="$(adblock_query "$target")"
-            printf '\n  %-22s %s\n' "$target" "${a:-no answer}"
-            case "$a" in
-                0.0.0.0) ok "blocked" ;;
-                "")      warn "no answer — is dnsmasq running on ${LAN_IP:-127.0.0.1}?" ;;
-                *)       warn "not blocked (resolves normally)" ;;
-            esac
+            adblock_query "$target"
+            printf '\n  %-22s %s\n' "$target" "${DNS_ADDR:-${DNS_RCODE:-no reply}}"
+            if [ -z "$DNS_RCODE" ]; then
+                # No header at all means the query timed out, and that is
+                # usually the domain rather than the resolver: dnsmasq forwards
+                # a name it does not hold and stays quiet while the upstream
+                # never answers. Ask dnsmasq something it answers by itself
+                # before accusing it of being down.
+                if dns_alive; then
+                    warn "not blocked — dnsmasq is up, but nothing answered for this name"
+                    warn "(the domain's own servers are failing, which is not something vpngw did)"
+                else
+                    warn "no reply from ${LAN_IP:-127.0.0.1} — is dnsmasq running there?"
+                fi
+            elif [ "$DNS_ADDR" = "0.0.0.0" ]; then
+                ok "blocked"
+            else
+                case "$DNS_RCODE" in
+                    NXDOMAIN) warn "not blocked — there is no such domain" ;;
+                    SERVFAIL) warn "not blocked — the domain itself failed to resolve upstream" ;;
+                    NOERROR)  if [ -n "$DNS_ADDR" ]; then
+                                  warn "not blocked (resolves to $DNS_ADDR)"
+                              else
+                                  warn "not blocked — the name has no A record of its own"
+                              fi ;;
+                    *)        warn "not blocked — the resolver answered $DNS_RCODE" ;;
+                esac
+            fi
             printf '\n' ;;
 
         list|show)
@@ -1046,12 +1096,11 @@ cmd_ads() {
             printf '  %-22s %s\n' "extra blocked" "${ADBLOCK_DENY:-(none)}"
 
             if [ "$ADBLOCK" = yes ] && have dig && svc_active "$DNSMASQ_SERVICE"; then
-                local a
-                a="$(adblock_query doubleclick.net)"
-                if [ "$a" = "0.0.0.0" ]; then
+                adblock_query doubleclick.net
+                if [ "$DNS_ADDR" = "0.0.0.0" ]; then
                     ok "live check: doubleclick.net is blocked"
                 else
-                    warn "live check: doubleclick.net → ${a:-no answer} (not blocked)"
+                    warn "live check: doubleclick.net → ${DNS_ADDR:-${DNS_RCODE:-no reply}} (not blocked)"
                 fi
             fi
             printf '\n' ;;
@@ -1594,10 +1643,10 @@ cmd_doctor() {
                 || d_bad "forced-DNS rule missing" "run 'vpngw restart'"
         fi
         if have dig && svc_active "$DNSMASQ_SERVICE"; then
-            local a
-            a="$(adblock_query doubleclick.net)"
-            [ "$a" = "0.0.0.0" ] && d_ok "live check" "doubleclick.net is blocked" \
-                                 || d_warn "live check" "doubleclick.net → ${a:-no answer}"
+            adblock_query doubleclick.net
+            [ "$DNS_ADDR" = "0.0.0.0" ] \
+                && d_ok "live check" "doubleclick.net is blocked" \
+                || d_warn "live check" "doubleclick.net → ${DNS_ADDR:-${DNS_RCODE:-no reply}}"
         fi
     fi
 

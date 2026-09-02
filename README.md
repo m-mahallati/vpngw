@@ -449,7 +449,12 @@ sudo mkdir -p /etc/systemd/journald.conf.d
 printf '[Journal]\nStorage=persistent\nSystemMaxUse=200M\n' |
     sudo tee /etc/systemd/journald.conf.d/50-persistent.conf
 sudo systemctl restart systemd-journald
+sudo journalctl --flush
 ```
+
+The `--flush` matters: restarting journald picks up the new setting but does not
+move what is already in `/run`, so without it `/var/log/journal` stays empty and
+you lose the current boot anyway. Check it took with `du -sh /var/log/journal`.
 
 **Something's stuck** — `sudo vpngw off` is always safe and fully reverses everything; it never touches rules it didn't create.
 
