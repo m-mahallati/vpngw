@@ -20,7 +20,7 @@ Most VPN clients only protect the device they're installed on. This lets any dev
 - **Kill switch** — if the tunnel drops, client traffic is dropped too, not silently sent out the plain uplink
 - **DNS leak guard** — the Pi's own resolver traffic is also confined to the tunnel
 - **Per-client rules, applied live** — `vpngw block <ip>` (no internet at all), `vpngw bypass <ip>` (skip the tunnel), `vpngw user-block <ssh-user>` (drop their outbound traffic, keep their SSH login working)
-- **Ad blocking** — `vpngw ads on` answers known ad and tracker domains with `0.0.0.0` for every client, with a built-in list for Apple TV / smart-TV ad networks ([and one honest limit](#ad-blocking))
+- **Ad blocking** — `vpngw ads on` answers known ad and tracker domains with `0.0.0.0` for every client, with built-in lists for Apple TV / smart-TV ad networks and for Iranian ad networks ([and one honest limit](#ad-blocking))
 - **Web dashboard** — status, live per-client bandwidth, and one-click block/bypass from your phone
 - **Auto-reconnect watchdog** — notices a dead tunnel and runs your VPN's reconnect command
 - **`vpngw doctor`** — diagnoses the whole setup and tells you what's wrong before you hit it
@@ -198,16 +198,43 @@ not remove the ad in front of a YouTube video. Nothing on the network can.
 
 ### Lists
 
-`ADBLOCK_LISTS` holds the blocklist URLs, in hosts format or one domain per
-line. The default is StevenBlack's unified list (~130k domains). A weekly
-systemd timer refreshes them, and `vpngw ads update` does it on demand. A
-download that fails keeps the previous copy rather than emptying the blocklist.
+There are two kinds of source list, because they end up on different sides of
+the block:
 
-On top of the downloaded lists, `ADBLOCK_TV=yes` (the default) adds a built-in
-list of Apple TV, YouTube and smart-TV ad and telemetry domains — the Google ad
-endpoints, `iadsdk.apple.com` and Apple's analytics collectors, and the ad
-networks set-top apps embed. These are blocked *with every subdomain*, unlike
-the flat downloaded lists. `vpngw ads list` prints all of it.
+- `ADBLOCK_LISTS` — hosts format, or one domain per line. Each entry blocks
+  that **exact** hostname. The defaults are StevenBlack's unified list (~78k
+  domains) and PersianBlocker's list of Iranian ad and tracking hostnames.
+- `ADBLOCK_LISTS_WILD` — Adblock/uBlock filter lists. Only their plain
+  `||domain^` rules are taken, and each blocks the domain **and every
+  subdomain**. The default is PersianBlocker's main list. Rules with options
+  (`$third-party`), paths or exceptions are ignored — DNS sees only a name, so
+  it cannot honour them, and obeying them anyway would take whole sites down.
+
+A weekly systemd timer refreshes both, and `vpngw ads update` does it on
+demand. A download that fails keeps the previous copy rather than emptying the
+blocklist.
+
+On top of the downloads there are two built-in lists, both blocked with every
+subdomain:
+
+- `ADBLOCK_TV=yes` (the default) — Apple TV, YouTube and smart-TV ad and
+  telemetry domains: the Google ad endpoints, `iadsdk.apple.com` and Apple's
+  analytics collectors, and the ad networks set-top apps embed.
+- `ADBLOCK_IR=yes` (the default) — Iranian ad networks, pop-under networks and
+  trackers: Yektanet, Tapsell, Sabavision, Adivery, Clickyab, Najva, Pushe,
+  Metrix and the rest. The international lists barely cover these — StevenBlack
+  knows three Yektanet hostnames and nothing about the others — which is why ad
+  blocking used to look like it was doing nothing on Persian sites. Only
+  companies whose whole business is advertising or tracking are listed; sites
+  that merely carry ads, such as `aparat.com` or `digikala.com`, are not.
+
+`vpngw ads list` prints all of it.
+
+If you installed `vpngw` before the Persian lists existed, your
+`/etc/vpngw.conf` still pins `ADBLOCK_LISTS` to StevenBlack alone, and a config
+file wins over the defaults. The next `vpngw ads update` notices that exact old
+value and adds the Persian list for you; a list you have edited yourself is
+left alone.
 
 ### When a list breaks something
 
@@ -244,8 +271,9 @@ which look like ordinary HTTPS on the wire.
 
 ### How it is wired up
 
-Downloaded lists become `/var/lib/vpngw/adblock/blocklist.hosts`, loaded with
-dnsmasq's `addn-hosts=`; the built-in list and `ADBLOCK_DENY` become
+Hosts-style downloads become `/var/lib/vpngw/adblock/blocklist.hosts`, loaded
+with dnsmasq's `addn-hosts=`; the built-in lists, the wildcards extracted from
+the Adblock-style downloads (`blocklist.wildcards`) and `ADBLOCK_DENY` become
 `address=/domain/0.0.0.0` lines in `/etc/dnsmasq.d/vpngw-adblock.conf`, which
 also covers subdomains. Every name is written for both address families —
 verified in a live dnsmasq: with only an A record, dnsmasq answers the A locally
@@ -347,7 +375,9 @@ This also assumes your VPN client puts the Pi's **default route** through the tu
 | `DNS_CACHE_SIZE` | dnsmasq cache entries |
 | `ADBLOCK` | `yes` / `no` — answer ad domains with `0.0.0.0` (use `vpngw ads on`) |
 | `ADBLOCK_TV` | include the built-in Apple TV / YouTube / smart-TV ad list |
-| `ADBLOCK_LISTS` | space-separated blocklist URLs, refreshed weekly |
+| `ADBLOCK_IR` | include the built-in Iranian ad-network / tracker list |
+| `ADBLOCK_LISTS` | space-separated hosts-format blocklist URLs, refreshed weekly |
+| `ADBLOCK_LISTS_WILD` | space-separated Adblock-format list URLs; their `\|\|domain^` rules become wildcards |
 | `ADBLOCK_ALLOW` | domains never blocked, subdomains included (use `vpngw ads allow`) |
 | `ADBLOCK_DENY` | extra domains to block, subdomains included (use `vpngw ads block`) |
 | `ADBLOCK_FORCE_DNS` | redirect client port-53 traffic to this Pi (use `vpngw ads force-dns`) |

@@ -39,10 +39,22 @@ ADBLOCK=no
 # telemetry domains that ships with vpngw (see: vpngw ads list).
 ADBLOCK_TV=yes
 
-# Hosts-format or plain-domain blocklists, re-downloaded weekly. The default is
-# StevenBlack's unified list (~130k domains). For a smaller list on an older Pi
-# try https://adaway.org/hosts.txt instead.
-ADBLOCK_LISTS="https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts"
+# yes = also block the built-in list of Iranian ad networks, pop-under networks
+# and trackers (Yektanet, Tapsell, Sabavision, Adivery, Najva and friends). The
+# international lists hardly cover these, which is why ad blocking can look
+# like it does nothing on Persian sites. Set to no outside Iran if you like.
+ADBLOCK_IR=yes
+
+# Hosts-format or plain-domain blocklists, re-downloaded weekly: StevenBlack's
+# unified list (~130k domains) plus PersianBlocker's list of Iranian ad and
+# tracking hostnames. For a smaller list on an older Pi try
+# https://adaway.org/hosts.txt instead of StevenBlack.
+ADBLOCK_LISTS="https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts https://codeberg.org/KhodeKiaa/PersianBlocker/raw/branch/main/PersianBlockerHosts.txt"
+
+# Adblock/uBlock-format lists, re-downloaded weekly. Only their plain ||domain^
+# rules are used, and each becomes a wildcard that also covers subdomains.
+# Rules with options, paths or exceptions are ignored — DNS cannot honour them.
+ADBLOCK_LISTS_WILD="https://codeberg.org/KhodeKiaa/PersianBlocker/raw/branch/main/PersianBlocker.txt"
 
 # vpngw ads allow <domain> / ads unallow <domain>
 # Never blocked, subdomains included. Use this when a list breaks an app.

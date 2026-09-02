@@ -26,6 +26,9 @@ STATE_DIR=/var/lib/vpngw
 ADBLOCK_CONF=/etc/dnsmasq.d/vpngw-adblock.conf
 ADBLOCK_DIR="$STATE_DIR/adblock"
 ADBLOCK_HOSTS="$ADBLOCK_DIR/blocklist.hosts"
+ADBLOCK_WILD="$ADBLOCK_DIR/blocklist.wildcards"
+ADBLOCK_RAW="$ADBLOCK_DIR/raw"            # cache of the hosts-style downloads
+ADBLOCK_RAW_WILD="$ADBLOCK_DIR/raw-wild"  # cache of the Adblock-style downloads
 ADBLOCK_TIMER=vpngw-adblock-update.timer
 
 # ----------------------------------------------------------------------------
@@ -45,7 +48,12 @@ DNSMASQ_SERVICE=dnsmasq
 # --- ad blocking ----------------------------------------------------------
 ADBLOCK=no                      # answer known ad/tracker domains with 0.0.0.0
 ADBLOCK_TV=yes                  # also use the built-in Apple TV / YouTube list
-ADBLOCK_LISTS="https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts"
+ADBLOCK_IR=yes                  # also use the built-in Iranian ad-network list
+# hosts-style lists: one exact hostname per line (or "0.0.0.0 name")
+ADBLOCK_LISTS_DEFAULT="https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts https://codeberg.org/KhodeKiaa/PersianBlocker/raw/branch/main/PersianBlockerHosts.txt"
+ADBLOCK_LISTS="$ADBLOCK_LISTS_DEFAULT"
+# Adblock-style lists: only their plain ||domain^ rules are used, as wildcards
+ADBLOCK_LISTS_WILD="https://codeberg.org/KhodeKiaa/PersianBlocker/raw/branch/main/PersianBlocker.txt"
 ADBLOCK_ALLOW=""                # domains never blocked (subdomains included)
 ADBLOCK_DENY=""                 # extra domains to block (subdomains included)
 ADBLOCK_FORCE_DNS=no            # redirect clients that hardcode their own resolver
@@ -531,6 +539,98 @@ appsflyer.com
 EOF
 }
 
+# Iranian ad networks, pop-under networks and trackers, blocked with every
+# subdomain. The global lists barely cover these — StevenBlack knows three
+# yektanet hostnames and nothing about Tapsell, Sabavision or Adivery — which
+# is why ad blocking can look like it is doing nothing on Persian sites.
+#
+# Every entry here is a company whose whole business is advertising, tracking
+# or push-notification spam, so blocking the parent domain is safe. Sites that
+# merely carry ads (aparat.com, digikala.com and the like) are not listed: the
+# downloaded lists block their individual ad hostnames instead. If one of these
+# ever breaks a page, lift it with: vpngw ads allow <domain>
+adblock_builtin_ir() {
+    cat <<'EOF'
+# --- ad networks / exchanges -----------------------------------------------
+yektanet.com
+yektanet.tech
+tapsell.ir
+tapsell.com
+sabavision.com
+adivery.com
+mediaad.org
+clickyab.com
+anetwork.ir
+netbina.com
+adro.co
+adro.ir
+adsima.net
+adnegah.net
+adpulse.ir
+adverge.ir
+adrooz.com
+adtodate.ir
+adexo.ir
+adexofiles.ir
+adskav.com
+adwised.com
+adwisedfs.com
+daartads.com
+kajads.com
+spellads.com
+binoads.ir
+bitad.ir
+zarad.net
+ylad.ir
+yelloadwise.ir
+wideads.com
+pooye-ads.com
+phoenixad.io
+magnetadservices.com
+newswidget.net
+triboon.net
+tabligheirani.ir
+
+# --- pop-under / forced-click networks -------------------------------------
+popupdl.ir
+popupme.net
+popupplus.ir
+popunder.ir
+popgozar.com
+popina.ir
+popland.info
+toppopup.com
+talapop.ir
+spellpop.ir
+facepop.org
+zarpop.com
+zarpop.ir
+fastclick.ir
+clickaval.com
+partclick.ir
+vatanclick.ir
+utopclick.com
+onclick.ir
+on-click.ir
+
+# --- analytics, attribution and push-notification spam ---------------------
+metrix.ir
+adtrace.io
+adtrace.ir
+adtrace.world
+najva.com
+pushe.co
+pushq.ir
+chabok.io
+notifhub.com
+webpushs.com
+intrack.ir
+analyt.ir
+amarfa.ir
+statsfa.com
+EOF
+}
+
 # stdin: hosts-file or plain-domain lines. stdout: one bare domain per line.
 adblock_normalise() {
     awk '
@@ -554,6 +654,31 @@ adblock_normalise() {
         }'
 }
 
+# stdin: an Adblock/uBlock filter list. stdout: one bare domain per line.
+#
+# Only the plainest rule shape is taken: "||domain^", which means "block this
+# domain and everything under it" and maps exactly onto a DNS wildcard. Every
+# other shape is skipped on purpose:
+#
+#   ||domain^$3p        blocks the domain only as a third party. DNS cannot see
+#                       who asked, so honouring this would take the whole site
+#                       down — and the list uses it for real sites like
+#                       aparat.com, not for ad servers.
+#   ||domain.com/ads/   a path rule. DNS resolves names, not paths.
+#   @@||domain^         an exception. Skipping it is safe: it can only un-block
+#                       something, and nothing here blocked it.
+#   ##selector          a cosmetic rule for a browser. Not our business.
+adblock_normalise_abp() {
+    awk '
+        { sub(/\r$/, "") }
+        /^\|\|[a-zA-Z0-9][a-zA-Z0-9._-]*\^$/ {
+            d = tolower(substr($0, 3, length($0) - 3))
+            if (d ~ /^([0-9]{1,3}\.){3}[0-9]{1,3}$/) next
+            if (d ~ /^[a-z0-9]([a-z0-9_-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9_-]*[a-z0-9])?)+$/)
+                print d
+        }'
+}
+
 # stdin/stdout: drop any domain that is allowlisted, or a subdomain of one
 adblock_filter_allow() {
     if [ -z "${ADBLOCK_ALLOW// /}" ]; then cat; return; fi
@@ -571,36 +696,42 @@ adblock_filter_allow() {
         }'
 }
 
-# the wildcard half: built-in list + ADBLOCK_DENY, minus anything allowlisted
+# the wildcard half: the built-in lists, the downloaded Adblock-style lists and
+# ADBLOCK_DENY, minus anything allowlisted
 adblock_wildcards() {
     {
         [ "$ADBLOCK_TV" = yes ] && adblock_builtin
+        [ "$ADBLOCK_IR" = yes ] && adblock_builtin_ir
+        cat "$ADBLOCK_WILD" 2>/dev/null
         for d in $ADBLOCK_DENY; do printf '%s\n' "$d"; done
     } | adblock_normalise | adblock_filter_allow | sort -u
 }
 
 adblock_list_file() {
-    printf '%s/raw/%s.txt' "$ADBLOCK_DIR" \
-        "$(printf '%s' "$1" | md5sum | cut -c1-12)"
+    printf '%s/%s.txt' "$1" \
+        "$(printf '%s' "$2" | md5sum | cut -c1-12)"
 }
 
-# Download every list in ADBLOCK_LISTS. A list that fails to download keeps its
-# previous copy — an ad blocker that empties itself because the wifi blipped is
-# worse than a slightly stale one.
-adblock_fetch() {
-    have curl || { warn "curl is not installed — cannot download blocklists"; return 1; }
-    mkdir -p "$ADBLOCK_DIR/raw"
+# adblock_fetch_into <cache dir> <parser> <url>...
+#
+# Download every list into its own cache directory. A list that fails to
+# download keeps its previous copy — an ad blocker that empties itself because
+# the wifi blipped is worse than a slightly stale one. The parser is only used
+# to report how many domains each list contributed.
+adblock_fetch_into() {
+    local dir="$1" parser="$2"; shift 2
+    mkdir -p "$dir"
 
     local url dest tmp got=0 want=0 keep=""
-    for url in $ADBLOCK_LISTS; do
+    for url in "$@"; do
         want=$((want + 1))
-        dest="$(adblock_list_file "$url")"
+        dest="$(adblock_list_file "$dir" "$url")"
         keep="$keep $dest"
         tmp="$dest.new"
         if curl -fsSL --max-time 120 -o "$tmp" "$url" && [ -s "$tmp" ]; then
             mv "$tmp" "$dest"
             got=$((got + 1))
-            log "$(adblock_normalise < "$dest" | wc -l) domains from $url"
+            log "$("$parser" < "$dest" | wc -l) domains from $url"
         else
             rm -f "$tmp"
             if [ -s "$dest" ]; then
@@ -611,29 +742,62 @@ adblock_fetch() {
         fi
     done
 
-    # drop caches for lists that are no longer configured
+    # drop caches for lists that are no longer configured, and any half-written
+    # download left behind by a run that was killed mid-transfer
     local f
-    for f in "$ADBLOCK_DIR"/raw/*.txt; do
+    for f in "$dir"/*.txt; do
         [ -e "$f" ] || continue
         case " $keep " in *" $f "*) ;; *) rm -f "$f" ;; esac
     done
+    rm -f "$dir"/*.txt.new
 
-    [ "$want" -eq 0 ] && warn "ADBLOCK_LISTS is empty — only the built-in list is used"
     [ "$got" -gt 0 ] || [ "$want" -eq 0 ]
 }
 
-# Compile the cached downloads into the hosts file dnsmasq loads.
+# A config file always wins over the defaults above, so an install made before
+# the Persian list existed would keep downloading StevenBlack alone forever, no
+# matter how often it updated. If /etc/vpngw.conf still holds exactly the old
+# default, move it forward; a list the user has actually edited is left alone.
+adblock_migrate_lists() {
+    [ -f "$CONF" ] || return 0
+    [ "$ADBLOCK_LISTS" = "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts" ] || return 0
+    ADBLOCK_LISTS="$ADBLOCK_LISTS_DEFAULT"
+    conf_set ADBLOCK_LISTS "$ADBLOCK_LISTS"
+    log "ADBLOCK_LISTS in $CONF was still the old default — added the Persian list"
+}
+
+adblock_fetch() {
+    have curl || { warn "curl is not installed — cannot download blocklists"; return 1; }
+    adblock_migrate_lists
+    local rc=0
+    adblock_fetch_into "$ADBLOCK_RAW"      adblock_normalise     $ADBLOCK_LISTS      || rc=1
+    adblock_fetch_into "$ADBLOCK_RAW_WILD" adblock_normalise_abp $ADBLOCK_LISTS_WILD || rc=1
+    if [ -z "${ADBLOCK_LISTS// /}" ] && [ -z "${ADBLOCK_LISTS_WILD// /}" ]; then
+        warn "no lists are configured — only the built-in lists are used"
+    fi
+    return $rc
+}
+
+# Compile the cached downloads: the hosts-style lists into the hosts file
+# dnsmasq loads, the Adblock-style lists into the wildcard list that
+# adblock_write turns into address=/name/ entries.
 adblock_compile() {
     mkdir -p "$ADBLOCK_DIR"
     local tmp="$ADBLOCK_HOSTS.new"
     # Both address families per name. Verified: with only an A record dnsmasq
     # answers A locally but still forwards the AAAA, so the ad host stays
     # reachable over IPv6 for anyone running with BLOCK_IPV6=no.
-    cat "$ADBLOCK_DIR"/raw/*.txt 2>/dev/null |
+    cat "$ADBLOCK_RAW"/*.txt 2>/dev/null |
         adblock_normalise | adblock_filter_allow | sort -u |
         awk '{print "0.0.0.0 " $0; print ":: " $0}' > "$tmp"
     mv "$tmp" "$ADBLOCK_HOSTS"
     chmod 644 "$ADBLOCK_HOSTS"
+
+    tmp="$ADBLOCK_WILD.new"
+    cat "$ADBLOCK_RAW_WILD"/*.txt 2>/dev/null |
+        adblock_normalise_abp | sort -u > "$tmp"
+    mv "$tmp" "$ADBLOCK_WILD"
+    chmod 644 "$ADBLOCK_WILD"
 }
 
 # distinct domains, not lines — each name is listed once per address family
@@ -845,7 +1009,10 @@ cmd_ads() {
             printf '\n  %sSources%s\n' "$C_DIM" "$C_OFF"
             [ "$ADBLOCK_TV" = yes ] &&
                 printf '    built-in TV/YouTube list (%s domains)\n' "$(adblock_builtin | adblock_normalise | wc -l)"
+            [ "$ADBLOCK_IR" = yes ] &&
+                printf '    built-in Iranian ad-network list (%s domains)\n' "$(adblock_builtin_ir | adblock_normalise | wc -l)"
             for u in $ADBLOCK_LISTS; do printf '    %s\n' "$u"; done
+            for u in $ADBLOCK_LISTS_WILD; do printf '    %s (wildcards)\n' "$u"; done
             printf '\n' ;;
 
         status|*)

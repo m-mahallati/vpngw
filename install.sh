@@ -71,7 +71,9 @@ DNSMASQ_SERVICE=dnsmasq
 # this Pi for DNS. Turn on with: vpngw ads on
 ADBLOCK=no
 ADBLOCK_TV=yes
-ADBLOCK_LISTS="https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts"
+ADBLOCK_IR=yes
+ADBLOCK_LISTS="https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts https://codeberg.org/KhodeKiaa/PersianBlocker/raw/branch/main/PersianBlockerHosts.txt"
+ADBLOCK_LISTS_WILD="https://codeberg.org/KhodeKiaa/PersianBlocker/raw/branch/main/PersianBlocker.txt"
 ADBLOCK_ALLOW=""
 ADBLOCK_DENY=""
 ADBLOCK_FORCE_DNS=no
