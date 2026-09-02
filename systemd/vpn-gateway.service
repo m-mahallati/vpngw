@@ -8,7 +8,11 @@ Type=oneshot
 RemainAfterExit=yes
 ExecStart=/usr/local/sbin/vpngw on
 ExecStop=/usr/local/sbin/vpngw off
-TimeoutStartSec=60
+# 'vpngw on' connects the VPN itself when VPN_RESTART_CMD is set and waits up to
+# VPN_CONNECT_WAIT (60s by default) for the tunnel, then restarts dnsmasq, which
+# on a Pi with ad blocking on means loading a hosts file of ~80k names. The old
+# 60s budget covered neither.
+TimeoutStartSec=240
 
 [Install]
 WantedBy=multi-user.target

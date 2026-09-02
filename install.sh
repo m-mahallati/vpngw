@@ -95,7 +95,12 @@ SSH_PORT=22
 # Command that brings your VPN back up, e.g. "xvpn connect". Leave empty and
 # the watchdog only detects and logs outages instead of fixing them.
 # Enable with: vpngw watchdog on
+# Command that connects your VPN, e.g. "xvpn connect <id>". vpngw runs it from
+# 'vpngw on' when the tunnel is down — including at boot — and the watchdog runs
+# it again if the tunnel later dies. Left empty, nothing brings the tunnel up.
 VPN_RESTART_CMD=""
+VPN_CONNECT_ON_START=yes
+VPN_CONNECT_WAIT=60
 WATCHDOG_PING_HOST="1.1.1.1"
 WATCHDOG_FAILS_BEFORE_ACTION=2
 WATCHDOG_COOLDOWN=120

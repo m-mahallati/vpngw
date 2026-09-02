@@ -305,6 +305,29 @@ Notes on how it's built:
 
 Bandwidth comes from a dedicated `VPNGW_ACCT` iptables chain holding target-less counter rules (one per direction per host), which tally bytes and fall through without affecting routing. `vpngw acct` shows the same numbers in the terminal; `vpngw acct reset` zeroes them.
 
+## Bringing the tunnel up
+
+`VPN_RESTART_CMD` is the one command `vpngw` will run to connect your VPN:
+
+```bash
+VPN_RESTART_CMD="xvpn connect <id>"
+```
+
+`vpngw on` runs it whenever the tunnel is down, and waits up to
+`VPN_CONNECT_WAIT` seconds (60 by default) for the interface to appear, trying
+the command a second time halfway through in case the VPN daemon was not
+listening yet. Since `vpn-gateway.service` runs `vpngw on` at boot, this is what
+gets the VPN back after a reboot. Set `VPN_CONNECT_ON_START=no` if you would
+rather connect the VPN yourself.
+
+This matters more than it looks. A VPN client's own systemd unit usually starts
+only its *daemon* — X-VPN's `ExecStart` is `xvpn serve` and nothing else — and
+the daemon has no saved session to reconnect to, so on its own the tunnel never
+comes back after a reboot. The watchdog below cannot cover that case either: it
+deliberately does nothing while the gateway is off, so if `vpngw on` never ran,
+the one thing that knows how to reconnect stays silent. `vpngw on` connecting
+the tunnel itself is what breaks that circle.
+
 ## Watchdog
 
 The kill switch stops leaks when the tunnel dies, but it won't bring the tunnel back. That's what the watchdog is for.
@@ -315,13 +338,9 @@ sudo vpngw watchdog status
 sudo vpngw watchdog off
 ```
 
-It runs every 60s via a systemd timer and pings `WATCHDOG_PING_HOST` **through** `VPN_IF` — an interface being "up" doesn't mean it's carrying traffic, so this catches a half-dead tunnel that an interface check would miss. After `WATCHDOG_FAILS_BEFORE_ACTION` consecutive failures it runs your reconnect command:
+It runs every 60s via a systemd timer and pings `WATCHDOG_PING_HOST` **through** `VPN_IF` — an interface being "up" doesn't mean it's carrying traffic, so this catches a half-dead tunnel that an interface check would miss. After `WATCHDOG_FAILS_BEFORE_ACTION` consecutive failures it runs the same `VPN_RESTART_CMD`.
 
-```bash
-VPN_RESTART_CMD="xvpn connect"
-```
-
-Set that in `/etc/vpngw.conf` first — left empty, the watchdog still detects and logs outages but won't act. `WATCHDOG_COOLDOWN` (default 120s) prevents restart loops while a slow VPN is still connecting, and the watchdog does nothing at all while the gateway is off.
+Left empty, the watchdog still detects and logs outages but won't act. `WATCHDOG_COOLDOWN` (default 120s) prevents restart loops while a slow VPN is still connecting, and the watchdog does nothing at all while the gateway is off — it guards a running gateway, it does not start one.
 
 Check what it's been doing with `vpngw watchdog status`, which includes the recent journal entries.
 
@@ -382,7 +401,9 @@ This also assumes your VPN client puts the Pi's **default route** through the tu
 | `ADBLOCK_DENY` | extra domains to block, subdomains included (use `vpngw ads block`) |
 | `ADBLOCK_FORCE_DNS` | redirect client port-53 traffic to this Pi (use `vpngw ads force-dns`) |
 | `DNSMASQ_SERVICE` | systemd unit name for dnsmasq |
-| `VPN_RESTART_CMD` | command the watchdog runs to reconnect, e.g. `xvpn connect` |
+| `VPN_RESTART_CMD` | command that connects the VPN, e.g. `xvpn connect <id>` |
+| `VPN_CONNECT_ON_START` | `vpngw on` runs it when the tunnel is down (this is what reconnects after a reboot) |
+| `VPN_CONNECT_WAIT` | seconds `vpngw on` waits for the tunnel after running it |
 | `WATCHDOG_PING_HOST` | pinged through the tunnel to prove it carries traffic |
 | `WATCHDOG_FAILS_BEFORE_ACTION` | consecutive failures before reconnecting |
 | `WATCHDOG_COOLDOWN` | seconds after a restart before checking again |
@@ -418,6 +439,17 @@ the Pi, or run `sudo vpngw ads force-dns on` to stop it choosing.
 **A video app shows a black screen since turning ad blocking on** — allow the ad
 SDK it waits for: `sudo vpngw ads allow imasdk.googleapis.com`. For anything
 else, find the domain in `sudo vpngw ads list` and allow it the same way.
+
+**Nothing comes back after a reboot** — check `systemctl is-enabled vpn-gateway.service` first (`sudo vpngw enable-boot` if it says disabled), then make sure `VPN_RESTART_CMD` is set in `/etc/vpngw.conf`. Without it the firewall rules come up at boot but the tunnel never does, so the kill switch blocks every client and it looks like the whole thing failed.
+
+**You cannot see what happened at boot** — Raspberry Pi OS keeps the journal in RAM to spare the SD card, so every log from before the last few hours is gone and `journalctl -b` cannot reach back to boot. It ships as `/usr/lib/systemd/journald.conf.d/40-rpi-volatile-storage.conf` with `Storage=volatile`. To keep logs across reboots:
+
+```bash
+sudo mkdir -p /etc/systemd/journald.conf.d
+printf '[Journal]\nStorage=persistent\nSystemMaxUse=200M\n' |
+    sudo tee /etc/systemd/journald.conf.d/50-persistent.conf
+sudo systemctl restart systemd-journald
+```
 
 **Something's stuck** — `sudo vpngw off` is always safe and fully reverses everything; it never touches rules it didn't create.
 

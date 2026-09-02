@@ -104,11 +104,20 @@ SSH_PORT=22
 
 # --- watchdog ---------------------------------------------------------
 
-# Command that brings your VPN back up when the tunnel dies, e.g.
-# "xvpn connect" or "systemctl restart xvpn". Leave empty and the watchdog
-# still detects and logs outages, it just won't try to fix them.
-# Enable with: vpngw watchdog on
+# Command that connects your VPN, e.g. "xvpn connect <id>" or
+# "systemctl restart xvpn". Leave it empty and vpngw never touches the tunnel:
+# the watchdog still detects and logs outages, it just won't try to fix them,
+# and nothing brings the tunnel up after a reboot.
+# Enable the watchdog with: vpngw watchdog on
 VPN_RESTART_CMD=""
+
+# yes = 'vpngw on' runs VPN_RESTART_CMD itself whenever the tunnel is down, and
+# waits VPN_CONNECT_WAIT seconds for it to appear. This is what connects the VPN
+# after a reboot: a VPN client's own systemd unit usually only starts its
+# daemon, and the watchdog will not act while the gateway is off, so without
+# this nothing brings the tunnel back.
+VPN_CONNECT_ON_START=yes
+VPN_CONNECT_WAIT=60
 
 # Pinged through the tunnel to prove it actually carries traffic — an
 # interface being "up" isn't enough.

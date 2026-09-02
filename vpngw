@@ -67,10 +67,15 @@ BYPASS_IPS=""                   # skip the tunnel, go out the normal uplink inst
 BLOCK_USERS=""
 SSH_PORT=22                     # exempted so blocking never kills a live session
 
-# --- watchdog -------------------------------------------------------------
-# Command that brings your VPN back up, e.g. "xvpn connect". Left empty the
-# watchdog still detects and logs a dead tunnel, but won't try to fix it.
+# --- bringing the tunnel up -----------------------------------------------
+# Command that connects your VPN, e.g. "xvpn connect <id>". Left empty, vpngw
+# never touches the tunnel: the watchdog still detects and logs a dead one, but
+# nothing tries to fix it, and nothing brings it up at boot.
 VPN_RESTART_CMD=""
+VPN_CONNECT_ON_START=yes        # run it from 'vpngw on' when the tunnel is down
+VPN_CONNECT_WAIT=60             # seconds to wait for the tunnel after running it
+
+# --- watchdog -------------------------------------------------------------
 WATCHDOG_PING_HOST="1.1.1.1"    # pinged through the tunnel to prove it works
 WATCHDOG_FAILS_BEFORE_ACTION=2  # consecutive failed checks before restarting
 WATCHDOG_COOLDOWN=120           # seconds to wait after a restart before rechecking
@@ -1056,16 +1061,49 @@ cmd_ads() {
 # ----------------------------------------------------------------------------
 # commands
 # ----------------------------------------------------------------------------
+# Bring the tunnel up, and wait for it to actually appear.
+#
+# Nothing else on the machine does this after a reboot. A VPN client's own
+# systemd unit normally only starts its daemon — X-VPN's ExecStart is
+# "xvpn serve" and nothing more — and the daemon has no saved session to
+# reconnect to, so the tunnel never comes back on its own. The watchdog does
+# know how to run VPN_RESTART_CMD, but it refuses to act unless the gateway is
+# already on, so it cannot be the boot path either: if the tunnel is missing
+# because nothing connected it, the watchdog is the one thing that will not
+# notice. Connecting from here breaks that circle.
+#
+# The command is tried twice, because at boot the VPN daemon may not be
+# listening yet when the first attempt lands, and a client CLI that cannot
+# reach its daemon fails immediately rather than waiting.
+vpn_connect() {
+    [ "$VPN_CONNECT_ON_START" = yes ] || return 1
+    [ -n "$VPN_RESTART_CMD" ] || return 1
+
+    local waited=0 retried=0
+    log "tunnel '$VPN_IF' is down — running: $VPN_RESTART_CMD"
+    eval "$VPN_RESTART_CMD" >/dev/null 2>&1
+    while [ "$waited" -lt "$VPN_CONNECT_WAIT" ]; do
+        iface_up "$VPN_IF" && { ok "tunnel '$VPN_IF' came up after ${waited}s"; return 0; }
+        sleep 2
+        waited=$((waited + 2))
+        if [ "$retried" -eq 0 ] && [ "$waited" -ge $((VPN_CONNECT_WAIT / 2)) ]; then
+            retried=1
+            log "still no tunnel — retrying: $VPN_RESTART_CMD"
+            eval "$VPN_RESTART_CMD" >/dev/null 2>&1
+        fi
+    done
+    return 1
+}
+
 cmd_on() {
     need_root on
     resolve_settings
 
     printf '\n  %sStarting VPN gateway%s\n' "$C_DIM" "$C_OFF"
 
-    if ! iface_exists "$VPN_IF"; then
-        warn "tunnel '$VPN_IF' is not up yet — rules installed, clients stay blocked until it appears"
-    elif ! iface_up "$VPN_IF"; then
-        warn "tunnel '$VPN_IF' exists but is down"
+    if ! iface_up "$VPN_IF"; then
+        vpn_connect ||
+            warn "tunnel '$VPN_IF' is not up — rules installed, clients stay blocked until it appears"
     fi
 
     set_sysctl 1 0 2
