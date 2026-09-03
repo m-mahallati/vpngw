@@ -337,6 +337,15 @@ A route without the accept is dropped by your own kill switch. An accept
 without the route never matches, because the kernel picks the route long before
 the `FORWARD` chain runs. `vpngw` installs both, in that order.
 
+It also masquerades that traffic out the uplink, which is less obvious. Without
+it a client's packet reaches your router still carrying the client's own LAN
+address, so the router sends the reply **straight back to the client** and it
+never passes through the Pi. That mostly works, but the return path becomes
+invisible here: conntrack never leaves `UNREPLIED`, the return rule never
+counts, and there is no way to tell a working route from a broken one.
+Masquerading pulls the whole flow back through the Pi, making it symmetric and
+observable.
+
 Names are resolved to addresses and cached in `/var/lib/vpngw/direct.ips`,
 because routing works on addresses. A DNS lookup that fails keeps the addresses
 it already had, rather than dropping the route to a bank because one lookup

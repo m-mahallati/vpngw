@@ -245,6 +245,21 @@ fw_apply() {
 
     # --- NAT: masquerade LAN traffic leaving the tunnel ----------------------
     iptables -t nat -A "$NAT_CHAIN" -s "$LAN_CIDR" -o "$VPN_IF" -j MASQUERADE
+
+    # Direct destinations get the same treatment on the way out the uplink, and
+    # for a reason that is easy to miss: without it a client's packet reaches
+    # the router still carrying the client's own LAN address, so the router
+    # sends the reply straight back to the client and it never passes through
+    # this Pi at all. That mostly works, but the return path is then invisible
+    # here — conntrack never leaves UNREPLIED, the return rule never counts, and
+    # there is no way to tell a working route from a broken one. Masquerading
+    # pulls the whole flow back through the Pi, which makes it both symmetric
+    # and observable.
+    local nat_dst
+    for nat_dst in $(direct_ips); do
+        iptables -t nat -A "$NAT_CHAIN" -s "$LAN_CIDR" -d "$nat_dst" \
+            -o "$LAN_IF" -j MASQUERADE
+    done
     iptables -t nat -I POSTROUTING 1 -j "$NAT_CHAIN"
 
     # --- DNAT: make every client actually use our resolver -------------------
