@@ -30,6 +30,9 @@ ADBLOCK_WILD="$ADBLOCK_DIR/blocklist.wildcards"
 ADBLOCK_RAW="$ADBLOCK_DIR/raw"            # cache of the hosts-style downloads
 ADBLOCK_RAW_WILD="$ADBLOCK_DIR/raw-wild"  # cache of the Adblock-style downloads
 ADBLOCK_TIMER=vpngw-adblock-update.timer
+DIRECT_CACHE="$STATE_DIR/direct.ips"
+DIRECT_LOCK="$STATE_DIR/direct.lock"
+DIRECT_TIMER=vpngw-direct-refresh.timer
 
 # ----------------------------------------------------------------------------
 # defaults (override in /etc/vpngw.conf)
@@ -61,6 +64,10 @@ ADBLOCK_FORCE_DNS=no            # redirect clients that hardcode their own resol
 # Per-client exceptions (space-separated IPs or CIDRs, managed by the CLI)
 BLOCK_IPS=""                    # denied entirely — no internet through the Pi at all
 BYPASS_IPS=""                   # skip the tunnel, go out the normal uplink instead
+
+# Per-destination exceptions: domains, IPs or CIDRs that must NOT go through the
+# tunnel, whoever asks for them. Managed with: vpngw direct add/del/list
+DIRECT_DESTS=""
 
 # Local accounts on the Pi whose outbound traffic is dropped. They can still
 # log in over SSH — only what they try to send out is blocked.
@@ -279,6 +286,17 @@ fw_apply() {
         iptables -A "$FWD_CHAIN" -i "$LAN_IF" -o "$LAN_IF" -d "$b" -j ACCEPT
     done
 
+    # 2b. direct destinations. The same shape as bypass, but chosen by where the
+    #     packet is going rather than by who sent it. direct_apply() is what
+    #     actually routes these out the uplink; these rules only permit the
+    #     result, and they have to sit above the kill switch or it drops them
+    #     for not heading into the tunnel.
+    local dst
+    for dst in $(direct_ips); do
+        iptables -A "$FWD_CHAIN" -i "$LAN_IF" -o "$LAN_IF" -d "$dst" -j ACCEPT
+        iptables -A "$FWD_CHAIN" -i "$LAN_IF" -o "$LAN_IF" -s "$dst" -j ACCEPT
+    done
+
     if [ "$KILL_SWITCH" = yes ]; then
         # 3. the kill switch proper: LAN traffic not headed for the tunnel dies
         #    here. This MUST be above the conntrack accept: a flow opened
@@ -402,6 +420,158 @@ route_apply() {
     for b in $BYPASS_IPS; do
         ip rule add from "$b" lookup "$BYPASS_TABLE" priority "$BYPASS_PRIO" 2>/dev/null
     done
+    return 0
+}
+
+# ----------------------------------------------------------------------------
+# direct destinations — sites that must NOT go through the tunnel
+# ----------------------------------------------------------------------------
+# Iranian banks, government portals and news sites routinely refuse foreign
+# addresses, and they refuse them quietly: the TCP connection is accepted, the
+# TLS handshake completes, and then the server simply never answers the request
+# until the browser gives up. Measured on khabaronline.ir through a Danish exit
+# — TCP up in 0.3s, TLS 1.3 verified, HTTP on port 80 fine, and zero bytes back
+# on 443 — while the same Pi routed out its own ISP got HTTP 200 in 1.7s.
+# Nothing local is broken and nothing reports an error, which is what makes it
+# so confusing to sit in front of.
+#
+# So these destinations leave through the normal uplink instead. That takes two
+# separate things, and this is the trap the bypass feature already fell into
+# once: a ROUTE to hand the packets to the router, and a firewall ACCEPT,
+# because the kill switch drops anything forwarded that is not headed for the
+# tunnel. A route without the accept is dropped; an accept without the route
+# never matches, since the kernel picks the route long before FORWARD runs.
+#
+# Names are resolved to addresses and cached, because routing works on
+# addresses. That cache is what 'vpngw direct refresh' rebuilds, and it is read
+# rather than re-resolved at boot — 'vpngw on' can easily run before DNS works.
+
+# stdout: one address or CIDR per line, from the cache
+direct_ips() {
+    [ -s "$DIRECT_CACHE" ] || return 0
+    awk '{print $2}' "$DIRECT_CACHE" | sort -u
+}
+
+# Re-resolve DIRECT_DESTS and rewrite the cache. A name that fails to resolve
+# keeps whatever addresses it already had: losing the route to a bank because
+# one DNS lookup timed out is worse than routing to a slightly stale address.
+direct_refresh() {
+    mkdir -p "$STATE_DIR"
+    [ -n "${DIRECT_DESTS// /}" ] || { : > "$DIRECT_CACHE"; return 0; }
+
+    local tmp="$DIRECT_CACHE.new" d ips ip kept=0 fresh=0
+    : > "$tmp"
+    for d in $DIRECT_DESTS; do
+        if valid_target "$d"; then
+            printf '%s %s\n' "$d" "$d" >> "$tmp"
+            continue
+        fi
+        ips=""
+        if have dig; then
+            ips="$(dig +short +time=3 +tries=2 "$d" A 2>/dev/null |
+                   grep -E '^([0-9]{1,3}\.){3}[0-9]{1,3}$')"
+        elif have getent; then
+            ips="$(getent ahostsv4 "$d" 2>/dev/null | awk '{print $1}' | sort -u)"
+        fi
+        if [ -n "$ips" ]; then
+            fresh=$((fresh + 1))
+            for ip in $ips; do printf '%s %s\n' "$d" "$ip" >> "$tmp"; done
+        elif [ -s "$DIRECT_CACHE" ] && grep -q "^$d " "$DIRECT_CACHE"; then
+            kept=$((kept + 1))
+            grep "^$d " "$DIRECT_CACHE" >> "$tmp"
+            warn "could not resolve $d — keeping its cached addresses"
+        else
+            warn "could not resolve $d — it has no addresses yet"
+        fi
+    done
+    mv "$tmp" "$DIRECT_CACHE"
+    chmod 644 "$DIRECT_CACHE"
+    log "direct list: $fresh name(s) resolved, $kept kept from cache, $(direct_ips | wc -l) address(es)"
+    return 0
+}
+
+# Refresh the addresses and move the routes to match, in place.
+#
+# The obvious shape — delete every route, re-resolve, add them all back — has a
+# window with no route at all, and the hourly refresh can land inside a
+# 'direct add' and interleave with it. That is not theoretical: the first live
+# test of this feature installed the firewall rules and no route, because the
+# timer fired mid-command and the two runs undid each other's work. The site
+# then fails exactly as it did before, while 'direct list' insists it is
+# configured. So only addresses that have genuinely gone get removed, the rest
+# are replaced in place, and a lock keeps two runs from overlapping at all.
+direct_sync() {
+    mkdir -p "$STATE_DIR"
+    if have flock; then
+        exec 9>"$DIRECT_LOCK"
+        flock -w 30 9 2>/dev/null || warn "another vpngw direct run is still going — continuing anyway"
+    fi
+
+    local before after addr
+    before="$(direct_ips)"
+    direct_refresh
+    after="$(direct_ips)"
+
+    [ -n "$LAN_GATEWAY" ] || LAN_GATEWAY="$(detect_lan_gateway)"
+    if [ -n "$LAN_GATEWAY" ]; then
+        for addr in $before; do
+            printf '%s\n' "$after" | grep -qxF "$addr" && continue
+            ip route del "$addr" via "$LAN_GATEWAY" dev "$LAN_IF" 2>/dev/null
+        done
+    fi
+    direct_apply
+
+    have flock && exec 9>&-
+    return 0
+}
+
+direct_timer() {
+    have systemctl || return 0
+    [ -f "/etc/systemd/system/$DIRECT_TIMER" ] || return 0
+    case "$1" in
+        on)  systemctl enable --now "$DIRECT_TIMER" >/dev/null 2>&1 ;;
+        off) systemctl disable --now "$DIRECT_TIMER" >/dev/null 2>&1 ;;
+    esac
+    return 0
+}
+
+direct_clear() {
+    have ip || return 0
+    [ -s "$DIRECT_CACHE" ] || return 0
+    # cmd_off gets here without resolve_settings having found the router, and
+    # the route can only be deleted with the same via/dev it was added with
+    [ -n "$LAN_GATEWAY" ] || LAN_GATEWAY="$(detect_lan_gateway)"
+    [ -n "$LAN_GATEWAY" ] || return 0
+    local ip
+    for ip in $(direct_ips); do
+        # only ours: same gateway and interface we installed it with
+        ip route del "$ip" via "$LAN_GATEWAY" dev "$LAN_IF" 2>/dev/null
+    done
+    return 0
+}
+
+# Install the host routes. More specific than any default, so they win whatever
+# the VPN client has done to the main table.
+direct_apply() {
+    have ip || return 0
+    [ -s "$DIRECT_CACHE" ] || return 0
+
+    [ -n "$LAN_GATEWAY" ] || LAN_GATEWAY="$(detect_lan_gateway)"
+    if [ -z "$LAN_GATEWAY" ]; then
+        warn "cannot find your router's IP — direct destinations will NOT work"
+        warn "set LAN_GATEWAY in $CONF (it's your normal default gateway)"
+        return 0
+    fi
+
+    local ip failed=0 n=0
+    for ip in $(direct_ips); do
+        if ip route replace "$ip" via "$LAN_GATEWAY" dev "$LAN_IF" 2>/dev/null; then
+            n=$((n + 1))
+        else
+            failed=$((failed + 1))
+        fi
+    done
+    [ "$failed" -gt 0 ] && warn "$failed direct route(s) could not be installed"
     return 0
 }
 
@@ -1110,6 +1280,112 @@ cmd_ads() {
 # ----------------------------------------------------------------------------
 # commands
 # ----------------------------------------------------------------------------
+cmd_direct() {
+    local action="${1:-status}" target="${2:-}"
+    case "$action" in
+        add)
+            need_root
+            [ -n "$target" ] || die "usage: vpngw direct add <domain|ip|cidr>"
+            valid_target "$target" || valid_domain "$target" ||
+                die "'$target' is not a domain, IP address or CIDR"
+            list_has "$DIRECT_DESTS" "$target" && { warn "$target is already direct"; exit 0; }
+            DIRECT_DESTS="$(list_add "$DIRECT_DESTS" "$target")"
+            conf_set DIRECT_DESTS "$DIRECT_DESTS"
+            resolve_settings
+            direct_sync
+            direct_timer on
+            if state_is_on; then
+                fw_apply
+                # the old flows still carry a tunnel path and a MASQUERADE
+                # binding; without dropping them the site keeps failing exactly
+                # as before until they expire
+                local ip
+                for ip in $(grep "^$target " "$DIRECT_CACHE" 2>/dev/null | awk '{print $2}'); do
+                    ct_flush_host "$ip"
+                done
+                ok "$target now goes out the normal uplink, not the tunnel"
+            else
+                ok "$target added — takes effect on the next 'vpngw on'"
+            fi ;;
+
+        del|rm|remove)
+            need_root
+            [ -n "$target" ] || die "usage: vpngw direct del <domain|ip|cidr>"
+            list_has "$DIRECT_DESTS" "$target" || { warn "$target is not in DIRECT_DESTS"; exit 0; }
+            resolve_settings
+            DIRECT_DESTS="$(list_del "$DIRECT_DESTS" "$target")"
+            conf_set DIRECT_DESTS "$DIRECT_DESTS"
+            direct_sync                        # drops the routes it no longer needs
+            [ -n "${DIRECT_DESTS// /}" ] || direct_timer off
+            if state_is_on; then
+                fw_apply
+                ok "$target goes back through the tunnel"
+            else
+                ok "$target removed — takes effect on the next 'vpngw on'"
+            fi ;;
+
+        refresh|update)
+            need_root
+            resolve_settings
+            direct_sync
+            if state_is_on; then
+                fw_apply
+                ok "direct routes rebuilt"
+            else
+                ok "addresses refreshed — takes effect on the next 'vpngw on'"
+            fi ;;
+
+        list|show)
+            printf '\n  %sDirect destinations%s (skip the tunnel, use the normal uplink)\n' \
+                "$C_DIM" "$C_OFF"
+            if [ -z "${DIRECT_DESTS// /}" ]; then
+                printf '    %s(none)%s\n\n' "$C_DIM" "$C_OFF"
+                return 0
+            fi
+            local d ips
+            for d in $DIRECT_DESTS; do
+                ips="$(grep "^$d " "$DIRECT_CACHE" 2>/dev/null | awk '{print $2}' | tr '\n' ' ')"
+                printf '    %-32s %s\n' "$d" "${ips:-<not resolved yet>}"
+            done
+            printf '\n' ;;
+
+        status|*)
+            resolve_soft
+            printf '\n'
+            printf '  %-22s %s\n' "direct destinations" "$(printf '%s' "$DIRECT_DESTS" | wc -w)"
+            printf '  %-22s %s\n' "addresses routed" "$(direct_ips | wc -l)"
+            if [ -s "$DIRECT_CACHE" ]; then
+                printf '  %-22s %s\n' "last refreshed" \
+                    "$(date -r "$DIRECT_CACHE" '+%Y-%m-%d %H:%M' 2>/dev/null || echo unknown)"
+            fi
+            if svc_enabled "$DIRECT_TIMER"; then
+                printf '  %-22s %s\n' "auto-refresh" "enabled (hourly)"
+            else
+                printf '  %-22s %s\n' "auto-refresh" "disabled"
+            fi
+            # A route that is not actually in the kernel is the failure that
+            # matters, so check rather than trust the config. resolve_soft does
+            # not work out the router, and without it every route looks missing
+            # — which is a worse lie than saying nothing.
+            [ -n "$LAN_GATEWAY" ] || LAN_GATEWAY="$(detect_lan_gateway)"
+            local addr missing=0
+            if [ -z "$LAN_GATEWAY" ]; then
+                warn "cannot find your router's IP — set LAN_GATEWAY in $CONF"
+                printf '\n'; return 0
+            fi
+            for addr in $(direct_ips); do
+                ip route show "$addr" 2>/dev/null |
+                    grep -q "via $LAN_GATEWAY" || missing=$((missing + 1))
+            done
+            if [ "$missing" -gt 0 ]; then
+                warn "$missing address(es) have no direct route installed — run: vpngw direct refresh"
+            elif [ -s "$DIRECT_CACHE" ]; then
+                ok "every address has a route around the tunnel"
+            fi
+            printf '\n' ;;
+    esac
+}
+
 # Bring the tunnel up, and wait for it to actually appear.
 #
 # Nothing else on the machine does this after a reboot. A VPN client's own
@@ -1158,8 +1434,12 @@ cmd_on() {
     set_sysctl 1 0 2
     ok "ip_forward enabled"
 
+    direct_apply
     fw_apply
     ok "firewall rules installed (kill switch: $KILL_SWITCH, ipv6 blocked: $BLOCK_IPV6)"
+    if [ -n "${DIRECT_DESTS// /}" ]; then
+        ok "$(direct_ips | wc -l) address(es) routed around the tunnel — vpngw direct list"
+    fi
 
     # before dnsmasq_write, so the single restart below picks both up
     if [ "$ADBLOCK" = yes ]; then
@@ -1199,6 +1479,7 @@ cmd_off() {
     printf '\n  %sStopping VPN gateway%s\n' "$C_DIM" "$C_OFF"
     fw_clear;        ok "firewall rules removed"
     route_clear;     ok "policy routes removed"
+    direct_clear;    ok "direct routes removed"
     dnsmasq_remove;  ok "dnsmasq stopped, config removed"
     set_sysctl 0 1 0
     ok "ip_forward disabled"
@@ -1249,6 +1530,10 @@ cmd_status() {
         printf '  %-22s %son%s (%s domains)\n' "Ad blocking" "$C_OK" "$C_OFF" "$(adblock_count)"
     else
         printf '  %-22s %s\n' "Ad blocking" "off"
+    fi
+    if [ -n "${DIRECT_DESTS// /}" ]; then
+        printf '  %-22s %s dest, %s address(es)\n' "Skipping the tunnel" \
+            "$(printf '%s' "$DIRECT_DESTS" | wc -w)" "$(direct_ips | wc -l)"
     fi
 
     if svc_enabled "$SERVICE"; then
@@ -1956,6 +2241,11 @@ usage() {
     vpngw bypass <ip>    skip the tunnel, use the normal uplink instead
     vpngw unbypass <ip>
 
+    vpngw direct add <domain|ip>   send ONE destination out the normal uplink,
+    vpngw direct del <domain|ip>   for every client — for Iranian sites that
+    vpngw direct list              refuse foreign addresses
+    vpngw direct refresh
+
     vpngw user-block <user>    drop a local account's outbound traffic
     vpngw user-unblock <user>  (they can still log in over SSH)
 
@@ -2002,6 +2292,9 @@ case "${1:-status}" in
     watchdog-check)    cmd_watchdog_check ;;
     web)               cmd_web "${2:-status}" ;;
     web-passwd)        cmd_web_passwd ;;
+    direct)            cmd_direct "${2:-status}" "${3:-}" ;;
+    direct-refresh)    need_root; resolve_settings; direct_sync
+                       state_is_on && fw_apply; exit 0 ;;
     block)             cmd_list_edit BLOCK_IPS  block    "${2:-}" ;;
     unblock)           cmd_list_edit BLOCK_IPS  unblock  "${2:-}" ;;
     bypass)            cmd_list_edit BYPASS_IPS bypass   "${2:-}" ;;

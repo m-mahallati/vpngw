@@ -305,6 +305,53 @@ Notes on how it's built:
 
 Bandwidth comes from a dedicated `VPNGW_ACCT` iptables chain holding target-less counter rules (one per direction per host), which tally bytes and fall through without affecting routing. `vpngw acct` shows the same numbers in the terminal; `vpngw acct reset` zeroes them.
 
+## Sites that must skip the tunnel
+
+```bash
+sudo vpngw direct add khabaronline.ir   # this site goes out your normal uplink
+sudo vpngw direct list                  # what is direct, and its addresses
+sudo vpngw direct del khabaronline.ir
+sudo vpngw direct refresh               # re-resolve now
+```
+
+Iranian banks, government portals and news sites routinely refuse foreign
+addresses, and they refuse them *silently*. Measured on `khabaronline.ir`
+through a Danish exit: TCP connects in 0.3s, TLS 1.3 completes and the
+certificate verifies, plain HTTP on port 80 answers in 0.59s — and HTTPS
+returns **zero bytes** until the browser gives up. The same Pi, same moment,
+routed out its own ISP: HTTP 200 in 1.7 seconds. Nothing local is broken,
+nothing logs an error, and the page just spins.
+
+`vpngw direct` sends those destinations out your normal uplink while everything
+else stays in the tunnel. It applies to every client, unlike `vpngw bypass`,
+which takes one whole device off the VPN for everything.
+
+It takes two things, and they are easy to get half-right:
+
+- a **route**, so the kernel hands those packets to your router instead of the
+  tunnel — `ip route replace <addr> via $LAN_GATEWAY dev $LAN_IF`
+- a **firewall accept above the kill switch**, because the kill switch drops
+  anything forwarded that is not headed into the tunnel
+
+A route without the accept is dropped by your own kill switch. An accept
+without the route never matches, because the kernel picks the route long before
+the `FORWARD` chain runs. `vpngw` installs both, in that order.
+
+Names are resolved to addresses and cached in `/var/lib/vpngw/direct.ips`,
+because routing works on addresses. A DNS lookup that fails keeps the addresses
+it already had, rather than dropping the route to a bank because one lookup
+timed out. `vpngw-direct-refresh.timer` re-resolves hourly; the cache is *read*
+rather than re-resolved at boot, since `vpngw on` can easily run before DNS
+works.
+
+Two things worth knowing:
+
+- **A subdomain is not covered by its parent.** These are addresses, not
+  domains. If a site also serves from `www.` on a different address, add that
+  name too.
+- **Adding a site drops its existing connections** (`conntrack`), because they
+  still carry the old tunnel path and would keep failing until they expired.
+
 ## Bringing the tunnel up
 
 `VPN_RESTART_CMD` is the one command `vpngw` will run to connect your VPN:
@@ -401,6 +448,7 @@ This also assumes your VPN client puts the Pi's **default route** through the tu
 | `ADBLOCK_DENY` | extra domains to block, subdomains included (use `vpngw ads block`) |
 | `ADBLOCK_FORCE_DNS` | redirect client port-53 traffic to this Pi (use `vpngw ads force-dns`) |
 | `DNSMASQ_SERVICE` | systemd unit name for dnsmasq |
+| `DIRECT_DESTS` | domains/IPs that skip the tunnel for every client (use `vpngw direct`) |
 | `VPN_RESTART_CMD` | command that connects the VPN, e.g. `xvpn connect <id>` |
 | `VPN_CONNECT_ON_START` | `vpngw on` runs it when the tunnel is down (this is what reconnects after a reboot) |
 | `VPN_CONNECT_WAIT` | seconds `vpngw on` waits for the tunnel after running it |
@@ -440,6 +488,12 @@ the Pi, or run `sudo vpngw ads force-dns on` to stop it choosing.
 SDK it waits for: `sudo vpngw ads allow imasdk.googleapis.com`. For anything
 else, find the domain in `sudo vpngw ads list` and allow it the same way.
 
+**An Iranian site hangs forever but everything else works** — it is refusing
+your VPN's exit address. Confirm it with `curl -sS -o /dev/null -w '%{http_code}\n'
+--max-time 20 https://thesite.ir/`: a hang ending in `000` here while other
+sites return `200` is the signature. Fix it with
+`sudo vpngw direct add thesite.ir`.
+
 **Nothing comes back after a reboot** — check `systemctl is-enabled vpn-gateway.service` first (`sudo vpngw enable-boot` if it says disabled), then make sure `VPN_RESTART_CMD` is set in `/etc/vpngw.conf`. Without it the firewall rules come up at boot but the tunnel never does, so the kill switch blocks every client and it looks like the whole thing failed.
 
 **You cannot see what happened at boot** — Raspberry Pi OS keeps the journal in RAM to spare the SD card, so every log from before the last few hours is gone and `journalctl -b` cannot reach back to boot. It ships as `/usr/lib/systemd/journald.conf.d/40-rpi-volatile-storage.conf` with `Storage=volatile`. To keep logs across reboots:
@@ -474,6 +528,7 @@ systemd/
   vpn-gateway.service     the gateway itself
   vpngw-watchdog.service  one watchdog check
   vpngw-watchdog.timer    runs the check every 60s
+  vpngw-direct-refresh.service  re-resolve the sites that skip the tunnel
   vpngw-adblock-update.service  refresh the ad blocklists
   vpngw-adblock-update.timer    runs the refresh weekly
   vpngw-web.service       the dashboard

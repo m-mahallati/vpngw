@@ -1,0 +1,14 @@
+[Unit]
+Description=Re-resolve vpngw direct destinations hourly
+
+[Timer]
+# Sites move between addresses, and a stale address means the route points at
+# somewhere the site no longer is — which looks exactly like the problem this
+# feature exists to fix. Hourly is cheap: it is a handful of DNS lookups.
+OnBootSec=3min
+OnUnitActiveSec=1h
+AccuracySec=1min
+Unit=vpngw-direct-refresh.service
+
+[Install]
+WantedBy=timers.target

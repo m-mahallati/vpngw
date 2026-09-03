@@ -1,0 +1,8 @@
+[Unit]
+Description=vpngw direct-destination refresh (re-resolve the sites that skip the tunnel)
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/vpngw direct-refresh
+TimeoutStartSec=120

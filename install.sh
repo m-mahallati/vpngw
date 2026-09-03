@@ -19,7 +19,8 @@ install -d -m 0755 /var/lib/vpngw /var/lib/vpngw/adblock
 
 echo "==> installing systemd units"
 for u in vpn-gateway.service vpngw-watchdog.service vpngw-watchdog.timer \
-         vpngw-adblock-update.service vpngw-adblock-update.timer vpngw-web.service; do
+         vpngw-adblock-update.service vpngw-adblock-update.timer \
+         vpngw-direct-refresh.service vpngw-direct-refresh.timer vpngw-web.service; do
     install -m 0644 "$SRC/systemd/$u" "/etc/systemd/system/$u"
 done
 systemctl daemon-reload
@@ -83,6 +84,10 @@ ADBLOCK_FORCE_DNS=no
 #   vpngw bypass <ip> / unbypass <ip>   skip the tunnel, use the normal uplink
 BLOCK_IPS=""
 BYPASS_IPS=""
+
+# Domains, IPs or CIDRs that must NOT go through the tunnel, for every client.
+# Manage with: vpngw direct add <domain> / vpngw direct list
+DIRECT_DESTS=""
 BYPASS_TABLE=51
 BYPASS_PRIO=100
 

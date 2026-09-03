@@ -56,6 +56,24 @@ ADBLOCK_LISTS="https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts 
 # Rules with options, paths or exceptions are ignored — DNS cannot honour them.
 ADBLOCK_LISTS_WILD="https://codeberg.org/KhodeKiaa/PersianBlocker/raw/branch/main/PersianBlocker.txt"
 
+# --- destinations that must skip the tunnel ---------------------------
+
+# Domains, IPs or CIDRs that go out your normal uplink instead of the tunnel,
+# for every client. Manage with:
+#   vpngw direct add <domain> / vpngw direct del <domain> / vpngw direct list
+#
+# This exists because Iranian banks, government portals and news sites refuse
+# foreign addresses, and refuse them silently: the connection is accepted, TLS
+# completes, then the server never answers and the browser just hangs. Adding
+# the site here sends it out your ISP, where it works, while everything else
+# stays in the tunnel.
+#
+# Names are resolved to addresses and re-resolved hourly by
+# vpngw-direct-refresh.timer, because routing works on addresses, not names.
+# A subdomain is not covered by its parent: if a site serves from www. on a
+# different address, add that name too.
+DIRECT_DESTS=""
+
 # vpngw ads allow <domain> / ads unallow <domain>
 # Never blocked, subdomains included. Use this when a list breaks an app.
 ADBLOCK_ALLOW=""
