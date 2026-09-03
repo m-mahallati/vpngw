@@ -1296,15 +1296,30 @@ cmd_ads() {
 # commands
 # ----------------------------------------------------------------------------
 cmd_direct() {
-    local action="${1:-status}" target="${2:-}"
+    local action="${1:-status}"
+    [ $# -gt 0 ] && shift
     case "$action" in
+        # Several destinations at once, because adding them one by one rebuilds
+        # the whole firewall and re-resolves every name each time. A bad name
+        # among them is skipped with a warning rather than aborting the batch:
+        # losing nineteen good bank domains to one typo is not a kindness.
         add)
             need_root
-            [ -n "$target" ] || die "usage: vpngw direct add <domain|ip|cidr>"
-            valid_target "$target" || valid_domain "$target" ||
-                die "'$target' is not a domain, IP address or CIDR"
-            list_has "$DIRECT_DESTS" "$target" && { warn "$target is already direct"; exit 0; }
-            DIRECT_DESTS="$(list_add "$DIRECT_DESTS" "$target")"
+            [ $# -gt 0 ] || die "usage: vpngw direct add <domain|ip|cidr> [more...]"
+            local t changed=0
+            for t in "$@"; do
+                if ! valid_target "$t" && ! valid_domain "$t"; then
+                    warn "'$t' is not a domain, IP address or CIDR — skipped"
+                    continue
+                fi
+                if list_has "$DIRECT_DESTS" "$t"; then
+                    warn "$t is already direct"
+                    continue
+                fi
+                DIRECT_DESTS="$(list_add "$DIRECT_DESTS" "$t")"
+                changed=$((changed + 1))
+            done
+            [ "$changed" -gt 0 ] || exit 0
             conf_set DIRECT_DESTS "$DIRECT_DESTS"
             resolve_settings
             direct_sync
@@ -1314,29 +1329,39 @@ cmd_direct() {
                 # the old flows still carry a tunnel path and a MASQUERADE
                 # binding; without dropping them the site keeps failing exactly
                 # as before until they expire
-                local ip
-                for ip in $(grep "^$target " "$DIRECT_CACHE" 2>/dev/null | awk '{print $2}'); do
-                    ct_flush_host "$ip"
+                local addr
+                for t in "$@"; do
+                    for addr in $(grep "^$t " "$DIRECT_CACHE" 2>/dev/null | awk '{print $2}'); do
+                        ct_flush_host "$addr" >/dev/null
+                    done
                 done
-                ok "$target now goes out the normal uplink, not the tunnel"
+                ok "$changed destination(s) now go out the normal uplink, not the tunnel"
             else
-                ok "$target added — takes effect on the next 'vpngw on'"
+                ok "$changed destination(s) added — takes effect on the next 'vpngw on'"
             fi ;;
 
         del|rm|remove)
             need_root
-            [ -n "$target" ] || die "usage: vpngw direct del <domain|ip|cidr>"
-            list_has "$DIRECT_DESTS" "$target" || { warn "$target is not in DIRECT_DESTS"; exit 0; }
+            [ $# -gt 0 ] || die "usage: vpngw direct del <domain|ip|cidr> [more...]"
+            local t changed=0
+            for t in "$@"; do
+                if ! list_has "$DIRECT_DESTS" "$t"; then
+                    warn "$t is not in DIRECT_DESTS"
+                    continue
+                fi
+                DIRECT_DESTS="$(list_del "$DIRECT_DESTS" "$t")"
+                changed=$((changed + 1))
+            done
+            [ "$changed" -gt 0 ] || exit 0
             resolve_settings
-            DIRECT_DESTS="$(list_del "$DIRECT_DESTS" "$target")"
             conf_set DIRECT_DESTS "$DIRECT_DESTS"
             direct_sync                        # drops the routes it no longer needs
             [ -n "${DIRECT_DESTS// /}" ] || direct_timer off
             if state_is_on; then
                 fw_apply
-                ok "$target goes back through the tunnel"
+                ok "$changed destination(s) go back through the tunnel"
             else
-                ok "$target removed — takes effect on the next 'vpngw on'"
+                ok "$changed destination(s) removed — takes effect on the next 'vpngw on'"
             fi ;;
 
         refresh|update)
@@ -2256,9 +2281,9 @@ usage() {
     vpngw bypass <ip>    skip the tunnel, use the normal uplink instead
     vpngw unbypass <ip>
 
-    vpngw direct add <domain|ip>   send ONE destination out the normal uplink,
-    vpngw direct del <domain|ip>   for every client — for Iranian sites that
-    vpngw direct list              refuse foreign addresses
+    vpngw direct add <domain>...   send destinations out the normal uplink,
+    vpngw direct del <domain>...   for every client — for Iranian banks and
+    vpngw direct list              sites that refuse foreign addresses
     vpngw direct refresh
 
     vpngw user-block <user>    drop a local account's outbound traffic
@@ -2307,7 +2332,7 @@ case "${1:-status}" in
     watchdog-check)    cmd_watchdog_check ;;
     web)               cmd_web "${2:-status}" ;;
     web-passwd)        cmd_web_passwd ;;
-    direct)            cmd_direct "${2:-status}" "${3:-}" ;;
+    direct)            cmd_direct "${2:-status}" "${@:3}" ;;
     direct-refresh)    need_root; resolve_settings; direct_sync
                        state_is_on && fw_apply; exit 0 ;;
     block)             cmd_list_edit BLOCK_IPS  block    "${2:-}" ;;
