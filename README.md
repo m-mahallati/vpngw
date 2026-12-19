@@ -369,6 +369,14 @@ Two things worth knowing:
 VPN_RESTART_CMD="xvpn connect <id>"
 ```
 
+If X-VPN refuses to reconnect while a stale session is active, disconnect
+first. This example lets X-VPN select the fastest server and protocol each
+time. The exit country can change.
+
+```bash
+VPN_RESTART_CMD="timeout 8 xvpn disconnect >/dev/null 2>&1 || true; timeout 60 xvpn c -f -p AUTO"
+```
+
 `vpngw on` runs it whenever the tunnel is down, and waits up to
 `VPN_CONNECT_WAIT` seconds (60 by default) for the interface to appear, trying
 the command a second time halfway through in case the VPN daemon was not
@@ -394,9 +402,11 @@ sudo vpngw watchdog status
 sudo vpngw watchdog off
 ```
 
-It runs every 60s via a systemd timer and pings `WATCHDOG_PING_HOST` **through** `VPN_IF` — an interface being "up" doesn't mean it's carrying traffic, so this catches a half-dead tunnel that an interface check would miss. After `WATCHDOG_FAILS_BEFORE_ACTION` consecutive failures it runs the same `VPN_RESTART_CMD`.
+It runs every 60s via a systemd timer and pings `WATCHDOG_PING_HOST` **through** `VPN_IF` — an interface being "up" doesn't mean it's carrying traffic, so this catches a half-dead tunnel that an interface check would miss. If ping fails, it tries HTTPS through the tunnel using Cloudflare’s trace endpoint with a fixed address and TLS hostname verification. After `WATCHDOG_FAILS_BEFORE_ACTION` consecutive failures it runs the same `VPN_RESTART_CMD` and rechecks connectivity before reporting recovery.
 
 Left empty, the watchdog still detects and logs outages but won't act. `WATCHDOG_COOLDOWN` (default 120s) prevents restart loops while a slow VPN is still connecting, and the watchdog does nothing at all while the gateway is off — it guards a running gateway, it does not start one.
+
+`vpngw test` compares valid IPv4 addresses from both interfaces using ipify, with the DNS-independent Cloudflare probe as a fallback. It reports DNS success only when the LAN resolver returns an IPv4 answer for example.com.
 
 Check what it's been doing with `vpngw watchdog status`, which includes the recent journal entries.
 

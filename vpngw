@@ -1591,6 +1591,31 @@ cmd_status() {
     printf '\n'
 }
 
+# Accept an actual A record, never dig diagnostics, CNAMEs or HTML.
+first_ipv4() {
+    awk -F. 'NF == 4 && !found {
+        for (i=1; i<=4; i++) if ($i !~ /^[0-9]+$/ || length($i)>3 || $i>255) next
+        print; found=1
+    } END {exit !found}'
+}
+
+# Keep TLS hostname verification while avoiding a dependency on local DNS.
+https_trace() {
+    curl -q -4fs --noproxy '*' --max-time 6 --interface "$1" \
+        --resolve www.cloudflare.com:443:104.16.123.96 \
+        https://www.cloudflare.com/cdn-cgi/trace
+}
+
+exit_ipv4() {
+    local result
+    if result="$(curl -q -4fs --noproxy '*' --max-time 6 --interface "$1" https://api.ipify.org)" &&
+        first_ipv4 <<< "$result"; then
+        return 0
+    fi
+    result="$(https_trace "$1")" || return 1
+    sed -n 's/^ip=//p' <<< "$result" | first_ipv4
+}
+
 cmd_test() {
     resolve_settings
     printf '\n'
@@ -1600,23 +1625,26 @@ cmd_test() {
     have curl || die "curl not installed"
 
     local direct tunnel
-    tunnel="$(curl -s --max-time 8 --interface "$VPN_IF" https://api.ipify.org || true)"
-    direct="$(curl -s --max-time 8 --interface "$LAN_IF" https://api.ipify.org || true)"
+    tunnel="$(exit_ipv4 "$VPN_IF")" || tunnel=""
+    direct="$(exit_ipv4 "$LAN_IF")" || direct=""
 
     printf '  %-22s %s\n' "exit IP via $VPN_IF" "${tunnel:-unreachable}"
     printf '  %-22s %s\n' "exit IP via $LAN_IF" "${direct:-unreachable/blocked}"
     printf '\n'
-    if [ -n "$tunnel" ] && [ "$tunnel" != "$direct" ]; then
+    if [ -n "$tunnel" ] && [ -n "$direct" ] && [ "$tunnel" != "$direct" ]; then
         ok "tunnel is carrying traffic to a different exit IP"
     else
         warn "could not confirm the tunnel is changing your exit IP"
     fi
 
     if state_is_on; then
-        local r
-        r="$(dig +short +time=3 +tries=1 @"$LAN_IP" example.com 2>/dev/null | head -1)"
-        [ -n "$r" ] && ok "DNS via $LAN_IP works (example.com → $r)" \
-                    || warn "DNS query to $LAN_IP failed (install dnsutils to test, or check dnsmasq)"
+        local answer r
+        if answer="$(dig +short +time=3 +tries=1 @"$LAN_IP" example.com A 2>/dev/null)" &&
+            r="$(first_ipv4 <<< "$answer")"; then
+            ok "DNS via $LAN_IP works (example.com → $r)"
+        else
+            warn "DNS query to $LAN_IP failed (install dnsutils to test, or check dnsmasq)"
+        fi
     fi
     printf '\n'
 }
@@ -1693,7 +1721,8 @@ human() {
 # ----------------------------------------------------------------------------
 tunnel_healthy() {
     iface_up "$VPN_IF" || return 1
-    ping -c1 -W3 -I "$VPN_IF" "$WATCHDOG_PING_HOST" >/dev/null 2>&1
+    ping -c1 -W3 -I "$VPN_IF" "$WATCHDOG_PING_HOST" >/dev/null 2>&1 ||
+        https_trace "$VPN_IF" >/dev/null
 }
 
 cmd_watchdog_check() {
@@ -1739,7 +1768,11 @@ cmd_watchdog_check() {
     echo "$now" > "$last_file"
     echo 0 > "$fail_file"
     if eval "$VPN_RESTART_CMD"; then
-        echo "restart command finished ok"
+        if tunnel_healthy; then
+            echo "tunnel recovered after restart"
+        else
+            echo "restart command returned success but tunnel health is unconfirmed"
+        fi
     else
         echo "restart command exited non-zero"
     fi
